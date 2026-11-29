@@ -55,6 +55,9 @@ pub(crate) struct Pending {
     wait_for_head_map: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// The switch that leaves this pipeline out while it is on (made as usual, so a switch changed
+    /// during a run takes effect at once): `VICTORY_SKIP_SHADOW_MASK`, `VICTORY_SKIP_IDLE_RT`.
+    optional: Option<&'static str>,
 }
 
 /// Pipelines made before the title entered, on its own D3D12 device.
@@ -174,6 +177,41 @@ fn ray_binning(shaders: &[Arc<Shader>]) -> bool {
     .any(|name| named(shaders, name))
 }
 
+/// The programs a switch can leave out while it runs (default: none are left out).
+/// Shadow masks: the title's ray-traced shadow pass (about 22 ms a run on the RTX 4060 profile) runs
+/// without BVH. Idle ray passes: bins and traces of rays that find nothing without BVH; never the
+/// passes `ambient.rs` reads (`TemporalResolve`, `CacheScreenSpaceRadiance`, the air-light pass).
+fn optional_skip(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    if named(shaders, b"CS_GenerateShadowMasks") {
+        return Some("VICTORY_SKIP_SHADOW_MASK");
+    }
+    let idle = [
+        &b"RayBinning"[..],
+        b"CS_ScreenProbes_GenerateShaderBins",
+        b"CS_ScreenProbes_TraceRays",
+        b"CS_ScreenProbes_EvaluateRayRequests",
+        b"CS_RaytraceVBuffer",
+    ];
+    idle.iter().any(|name| named(shaders, name)).then_some("VICTORY_SKIP_IDLE_RT")
+}
+
+/// Whether the optional skip `switch` is on now: its `VICTORY_AB` phase in a diagnostics build, else
+/// its variable is `1`. Off while the ray-tracing builder is on (the rays then find something).
+fn skipping(switch: &'static str) -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick(switch) {
+        return on && !builder_on();
+    }
+    static ON: [OnceLock<bool>; 2] = [OnceLock::new(), OnceLock::new()];
+    let slot = usize::from(switch == "VICTORY_SKIP_IDLE_RT");
+    *ON[slot].get_or_init(|| !builder_on() && std::env::var_os(switch).is_some_and(|v| v == "1"))
+}
+
+fn builder_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
 fn left_out(shaders: &[Arc<Shader>], skip_hashes: &[String]) -> Option<&'static str> {
     // `VICTORY_RT_BINNING_SKIP=1` (off by default, an image-quality trade to be judged by eye): also
     // leave out the ray-binning programs while the ray-tracing builder is off.
@@ -270,6 +308,7 @@ impl Pending {
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
         let left_out = left_out(&shaders, skip_hashes);
+        let optional = optional_skip(&shaders);
         let key = key.finalize().to_hex()[..32].to_owned();
         let made = OnceLock::new();
         if left_out.is_none()
@@ -287,6 +326,7 @@ impl Pending {
             head_map,
             wait_for_head_map,
             left_out,
+            optional,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -455,7 +495,7 @@ fn ready_with<'a>(
     head_wait: &HeadMapWait,
     wait_for_frame: impl FnOnce(&Pending),
 ) -> Option<&'a HostPipeline> {
-    if p.left_out.is_some() {
+    if p.left_out.is_some() || p.optional.is_some_and(skipping) {
         return None;
     }
     // A still-pending pipeline was requested by the title too. Prewarm it

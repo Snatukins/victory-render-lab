@@ -68,6 +68,10 @@ param(
     [ValidateSet('quality', 'balanced', 'performance')][string]$Dlss4K,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [ValidateSet('auto', '7900xtx', '4070', '4070tisuper', '4090', '4060', '3060', 'laptop')][string]$Machine = 'auto',
+    # -Graphics low: the title's own quality keys (settings.xml) lowered; default restores the original.
+    [ValidateSet('default', 'low')][string]$Graphics = 'default',
+    # -Fast: more frames, lower image quality: DLSS Performance, -Graphics low, ray-binning passes left out.
+    [switch]$Fast,
     [hashtable]$More = @{}
 )
 if ($Safe -and $Performance -eq 'addons') { throw 'Use either -Safe or -Performance addons.' }
@@ -273,6 +277,9 @@ if ($Machine -eq '4060') {
         # 5-10 % lower frame time in 9 of 9 comparable pairs (docs/fill-title-confirm-2026-11-29.md).
         # Risk: a constant a shader writes later is read as it was. Off: -More @{VICTORY_FILL_TITLE='0'}.
         $settings.VICTORY_FILL_TITLE = '2'
+        # Stand-in for the ray-traced indirect light: 1.0 lights characters more than 0.8 at no frame cost
+        # (docs/ambient-1-0-2026-11-29.md, docs/ambient-corridor-2026-11-29.md). Off: -More @{VICTORY_AMBIENT='0.8'}.
+        $settings.VICTORY_AMBIENT = '1.0'
     }
     if (-not $PSBoundParameters.ContainsKey('Console')) { $Console = 'series-s' }
     if (-not $PSBoundParameters.ContainsKey('WarmPipelines')) { $WarmPipelines = $true }
@@ -310,6 +317,17 @@ if ($PrimePipelines) {
     $settings.VICTORY_PRIME_PIPELINES = '1'
     $settings.VICTORY_PRIME_LIMIT = [string]$PrimeLimit
 }
+# Measured on the RTX 4060 (docs/dlss-performance-2026-11-29.md, docs/rt-binning-skip-2026-11-29.md,
+# docs/low-settings-2026-11-29.md): DLSS Performance -9 %, ray-binning passes left out -3 to -5 %,
+# the title's lower quality keys about -5 %. Costs image sharpness and some shadow/detail quality.
+if ($Fast) {
+    if (-not $Fsr) { $Dlss = 'performance' }
+    $settings.VICTORY_RT_BINNING_SKIP = '1'
+    # The other ray passes that find nothing without BVH (docs/gpu-pass-switches-2026-11-29.md): about -6 %.
+    # VICTORY_SKIP_SHADOW_MASK stays off: -7 % but the GPU reset once in three phases with it on.
+    $settings.VICTORY_SKIP_IDLE_RT = '1'
+    if (-not $PSBoundParameters.ContainsKey('Graphics')) { $Graphics = 'low' }
+}
 if ($Fsr -or $Dlss) { $settings.Remove('VICTORY_UPSCALER') }
 if ($Fsr) { $settings.VICTORY_FSR = $Fsr.ToLowerInvariant() }
 if ($Dlss) { $settings.VICTORY_DLSS = $Dlss.ToLowerInvariant() }
@@ -338,6 +356,35 @@ if ($GpuProfile) {
     $settings.VICTORY_GPU_PROFILE_DIR = if ($GpuProfileDir) { $GpuProfileDir } else { Join-Path $PSScriptRoot '..\work\gpu-profiles' }
 }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+# The title's own quality keys live in <data>\<id>\storage\settings\settings.xml. `low` is written from
+# the saved original (settings.xml.bak, made once) so it never stacks; `default` puts the original back.
+if ($Graphics -ne 'default') {
+    $low = [ordered]@{
+        rtDynamicShadows = 'false'; shadowParticleShadows = 'false'; motionBlur = 'false'
+        waterReflectionSSR = 'false'; ssroSampleCount = '1'; grassLod = '0.400000'
+        lodScale = '0.800000'; smallCullThreshold = '2.000000'; damageModelsEnabled = 'false'
+    }
+    $dataRoot = $env:VICTORY_DATA_DIR
+    $xml = if ($dataRoot -and (Test-Path -LiteralPath $dataRoot)) {
+        Get-ChildItem -LiteralPath $dataRoot -Recurse -Filter settings.xml -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\storage\\settings\\' } | Select-Object -First 1
+    }
+    if (-not $xml) {
+        Write-Warning '-Graphics: no settings.xml under VICTORY_DATA_DIR (start the game once, then retry); left as it is.'
+    } else {
+        $bak = "$($xml.FullName).bak"
+        if (-not (Test-Path -LiteralPath $bak)) { Copy-Item -LiteralPath $xml.FullName -Destination $bak }
+        $text = [IO.File]::ReadAllText($bak)
+        foreach ($k in $low.Keys) {
+            $text = [regex]::Replace($text, ('(<' + $k + ' value=")[^"]*(")'), ('${1}' + $low[$k] + '${2}'))
+        }
+        [IO.File]::WriteAllText($xml.FullName, $text, (New-Object Text.UTF8Encoding($false)))
+    }
+}
+elseif ($PSBoundParameters.ContainsKey('Graphics') -and $env:VICTORY_DATA_DIR) {
+    $bak = Get-ChildItem -LiteralPath $env:VICTORY_DATA_DIR -Recurse -Filter settings.xml.bak -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($bak) { Copy-Item -LiteralPath $bak.FullName -Destination ($bak.FullName -replace '\.bak$', '') -Force }
+}
 if ($settings.VICTORY_GPU_PROFILE -ne '0' -and $Build -ne 'diag') {
     throw 'Sampled GPU profiling requires the diagnostics build (-Build diag).'
 }

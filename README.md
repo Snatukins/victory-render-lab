@@ -49,6 +49,10 @@ Frame generation is off in every run, so these are rendered frames. The remainin
 follows the title's own streaming speed, not the look interval; [memory](docs/midtier-track3-memory-2026-11-29.md)
 does not page while standing and does not explain the 450-580 ms hitches; [Track 1 waits](docs/midtier-track1-2026-11-29.md)
 are worth at most 25-40 ms; [GPU time by pass](docs/midtier-track1-2026-11-29.md) is led by shadow masks (5.6 %).
+Later the same day ([write-up](docs/gpu-pass-switches-2026-11-29.md)): removing every barrier wait is worth only
+4-5 % (and resets the GPU), nine lowered game quality keys about 5.5 %, moving the 174 MB title heap off the
+system-memory path made frames 10-20 % worse, and leaving out the ray passes that find nothing without BVH is worth
+about 6-7 % (opt-in `-Fast`). The shadow-mask pass is worth about 7 % but is not safe to leave out (one GPU reset).
 Still open: the glowing white/violet eyes in close-ups (intermittent, [capture](docs/midtier-track5-capture-2026-11-29.md)),
 dark characters from the missing ray-traced light ([ambient 1.0](docs/ambient-1-0-2026-11-29.md)), flat textures at scene starts.
 

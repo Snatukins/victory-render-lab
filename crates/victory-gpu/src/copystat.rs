@@ -143,6 +143,13 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    /// Of the waits above (title side), those that came with no draw or
+    /// dispatch recorded on the thread since the one before: a wait for
+    /// nothing, as far as the title's own calls go (a lower bound).
+    WaitsEmpty,
+    /// Of `WaitsForGroups`, those made by the title's pipeline syncs rather
+    /// than its barrier groups.
+    WaitsFromSync,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -326,16 +333,49 @@ pub(crate) fn card_waited(us: u64, what: impl FnOnce() -> String) {
 /// for `groups` (the title's barrier groups record no wait for earlier
 /// shader writes), bit 1 for `indirect` (the pass that bounds an indirect
 /// command runs without its two such waits; its state changes stay), both
-/// bits for `both`. For timing only: without the waits a shader may read
+/// bits for `both`. Bit 0 covers the title's pipeline syncs too (the same
+/// counter). `VICTORY_AB=<s>,VICTORY_BARRIER_TEST_GROUPS,VICTORY_BARRIER_TEST_INDIRECT`
+/// switches the two bits while the title runs (a name listed there takes
+/// over its bit). For timing only: without the waits a shader may read
 /// what another has not finished writing.
 pub(crate) fn barrier_test() -> u8 {
     static TEST: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *TEST.get_or_init(|| match std::env::var("VICTORY_BARRIER_TEST").as_deref() {
+    static AB: std::sync::OnceLock<[Option<u32>; 2]> = std::sync::OnceLock::new();
+    let mut test = *TEST.get_or_init(|| match std::env::var("VICTORY_BARRIER_TEST").as_deref() {
         Ok("groups") => 1,
         Ok("indirect") => 2,
         Ok("both") => 3,
         _ => 0,
-    })
+    });
+    let ab = AB.get_or_init(|| {
+        [crate::ab::bit("VICTORY_BARRIER_TEST_GROUPS"), crate::ab::bit("VICTORY_BARRIER_TEST_INDIRECT")]
+    });
+    for (i, bit) in ab.iter().enumerate() {
+        if let Some(bit) = bit {
+            test = test & !(1 << i) | u8::from(crate::ab::on(*bit)) << i;
+        }
+    }
+    test
+}
+
+thread_local! {
+    /// A draw or dispatch was recorded on this thread since the last full
+    /// wait (starts true: the first wait is not counted as empty).
+    static WORK_SINCE_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// A draw or dispatch call of the title (any kind) on this thread.
+pub(crate) fn work() {
+    WORK_SINCE_WAIT.with(|w| w.set(true));
+}
+
+/// The title asked for a full wait for shader writes (a barrier group, a
+/// pipeline sync or a barrier on a buffer): counted as empty when no draw
+/// or dispatch came since the one before on this thread.
+pub(crate) fn full_wait() {
+    if !WORK_SINCE_WAIT.with(|w| w.replace(false)) {
+        add(C::WaitsEmpty, 1);
+    }
 }
 
 /// Per range compared after a submission (start, length): times, and the
@@ -1545,11 +1585,14 @@ pub(crate) fn log(frames: f64) {
         );
     }
     tracing::info!(
-        "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
-         for its barriers on buffers; {:.0} indirect commands bounded (scratch transitions and leading \
-         UAV waits retained); barrier experiment {}",
+        "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups and \
+         pipeline syncs ({:.0} of them syncs), {:.0} for its barriers on buffers; {:.0} of all these \
+         came with no draw or dispatch since the one before; {:.0} indirect commands bounded (scratch \
+         transitions and leading UAV waits retained); barrier experiment {}",
         c[C::WaitsForGroups as usize],
+        c[C::WaitsFromSync as usize],
         c[C::WaitsForBuffers as usize],
+        c[C::WaitsEmpty as usize],
         c[C::IndirectBounded as usize],
         barrier_test()
     );
