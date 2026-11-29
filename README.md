@@ -99,6 +99,7 @@ Set `game_dir` in `victory.toml` to your title directory. See [local test proced
 
 - **[Snatukins](https://github.com/Snatukins)** leads VIctory Render Lab, including the RTX 4060 renderer integration, launcher and pipeline-cache work, and local graphics and performance testing.
 - **Marvisak and the VIctory contributors** built the compatibility layer. **Taynan Piza / TaynanGT and the Vice-Tay contributors** developed the imported renderer baseline. **Maxime Cambou** contributed NVIDIA profile tuning and reduced CPU waits for compatible fills.
+- **Codex** (OpenAI's coding agent) authored 20 commits in this history (`git log --author=Codex`), part of the local RTX 4060 integration and diagnostics work. GitHub's contributor list cannot show it, because those commits carry no email tied to a GitHub account.
 - **Claude** (Anthropic's AI assistant) co-authored the measurement, analysis and documentation work in the mid-tier commits (see their `Co-Authored-By` lines).
 - Original authorship and imported commits are preserved. See the [full upstream contributor credits](docs/credits.md) and [GPL-3.0-or-later license](LICENSE).
 
