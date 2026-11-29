@@ -40,6 +40,8 @@ the mean of matched A/B phases inside one run (same scene, settings and draw cou
 | Start of mid-tier work (`VICTORY_FILL_TITLE=0`) | 239.5 ms | 4.18 | n/a | reference |
 | `VICTORY_FILL_TITLE=2`, 9 of 9 pairs over 3 runs | 221.6 ms | 4.51 | **-7.5 %** | default on the 4060 profile |
 | Ray-binning skip `VICTORY_RT_BINNING_SKIP=1` | 214.6 ms | 4.66 | about -4 % more | opt-in, one run, near noise |
+| Idle ray passes left out `VICTORY_SKIP_IDLE_RT=1` (a later run: 228.8 ms with nothing left out, 4.37 FPS) | 214.3 ms | 4.67 | **-6.3 %** | opt-in `-Fast`, clean in 3 phases |
+| Shadow-mask pass also left out (same run) | 197.1 ms | 5.07 | -13.9 % with the row above | **not shipped**: the GPU reset once |
 | DLSS Performance instead of Balanced | -9 % | n/a | -9 % | opt-in, costs sharpness |
 
 Frame generation is off in every run, so these are rendered frames. The remaining cost is the GPU
