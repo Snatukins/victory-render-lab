@@ -73,11 +73,11 @@ pub(crate) fn probe_level() -> u8 {
 /// reserved, which the host refuses, and what a view shows changes when
 /// the title maps pages.
 ///
-/// What it assumes, for 2: nothing reads title memory that a submission
-/// not yet run writes through such a buffer. With every submission waited
-/// for (the default) that holds; with `VICTORY_LATE_WAIT` it does not,
-/// since the flights' rules know shader writes only by the ranges copies
-/// declare. Do not combine 2 with late wait.
+/// GPU writes declared through imported buffers join the flight dependency
+/// ranges even though they need no snapshot or copyback. Later deferred CPU
+/// copies and texture/scratch uploads therefore wait for those writes. This
+/// does not establish coherence for untracked title CPU reads or every
+/// overlapping mirrored buffer/texture alias; those remain separate work.
 ///
 /// shortcut: while a window is in place the title cannot decommit, free
 /// or protect its pages (the call fails with error 87; the probe shows

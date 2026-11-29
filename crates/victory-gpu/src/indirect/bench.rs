@@ -187,6 +187,7 @@ fn bench_indirect_draw_barriers() {
     let clamps = [
         make_from(device, OLD_SOURCE).expect("the old clamp"),
         make_for(device).expect("the clamp"),
+        make_single_for(device).expect("the single-record clamp"),
     ];
     // SAFETY: plain D3D12 object creation with valid descriptions; the
     // objects outlive every list recorded and run below.
@@ -374,7 +375,7 @@ fn bench_indirect_draw_barriers() {
 
         // One frame's lists: GPU ms (timestamps around the list), CPU ms
         // recording it, ms from submission to the end of its run.
-        let mut frame = |barriers: Barriers, clamp: &Clamp, window: u32, card: bool| -> [f64; 3] {
+        let mut frame = |barriers: Barriers, clamp: &Clamp, window: u32, card: bool, post_wait: bool| -> [f64; 3] {
             allocator.Reset().unwrap();
             list.Reset(&allocator, None).unwrap();
             let recording = std::time::Instant::now();
@@ -399,7 +400,7 @@ fn bench_indirect_draw_barriers() {
             let mut state = D3D12_RESOURCE_STATE_COMMON;
             for first in (0..DRAWS).step_by(window as usize) {
                 let records = window.min(DRAWS - first);
-                assert!(record_clamp_as(
+                assert!(record_clamp_with_post_wait(
                     clamp,
                     &list,
                     (&scratch, state),
@@ -408,6 +409,7 @@ fn bench_indirect_draw_barriers() {
                     None,
                     (0, STEP, records),
                     window > 1,
+                    post_wait,
                 ));
                 state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
                 list.SetPipelineState(&pso);
@@ -448,26 +450,30 @@ fn bench_indirect_draw_barriers() {
 
         // What `main` records, then this branch; the windows a step at a
         // time (barriers, then the clamp's one charge per group).
-        let (old, new) = (&clamps[0], &clamps[1]);
+        let (old, new, single) = (&clamps[0], &clamps[1], &clamps[2]);
         // The last two keep the budget in the card's memory instead of
         // memory the CPU maps (where the list's budget is now).
-        let cases: [(&str, Barriers, &Clamp, u32, bool); 7] = [
-            ("one at a time, main", Barriers::Old, old, 1, false),
-            ("one at a time, this", Barriers::New, new, 1, false),
-            ("windows of 32, main", Barriers::Old, old, WINDOW, false),
-            ("windows, new barriers", Barriers::New, old, WINDOW, false),
-            ("windows of 32, this", Barriers::New, new, WINDOW, false),
-            ("one at a time, card", Barriers::New, new, 1, true),
-            ("windows of 32, card", Barriers::New, new, WINDOW, true),
+        let cases: [(&str, Barriers, &Clamp, u32, bool, bool); 11] = [
+            ("one at a time, main", Barriers::Old, old, 1, false, true),
+            ("one at a time, this", Barriers::New, new, 1, false, true),
+            ("windows of 32, main", Barriers::Old, old, WINDOW, false, true),
+            ("windows, new barriers", Barriers::New, old, WINDOW, false, true),
+            ("windows of 32, this", Barriers::New, new, WINDOW, false, true),
+            ("one at a time, card", Barriers::New, new, 1, true, true),
+            ("windows of 32, card", Barriers::New, new, WINDOW, true, true),
+            ("single, transition only", Barriers::New, new, 1, true, false),
+            ("window, transition only", Barriers::New, new, WINDOW, true, false),
+            ("single-thread, waits", Barriers::New, single, 1, true, true),
+            ("single-thread, transition", Barriers::New, single, 1, true, false),
         ];
         // Warm up, then the cases in turn, so drift falls on all alike.
-        for &(_, barriers, clamp, window, card) in &cases {
-            frame(barriers, clamp, window, card);
+        for &(_, barriers, clamp, window, card, post_wait) in &cases {
+            frame(barriers, clamp, window, card, post_wait);
         }
         let mut times: Vec<Vec<[f64; 3]>> = vec![Vec::new(); cases.len()];
         for _ in 0..RUNS {
-            for (i, &(_, barriers, clamp, window, card)) in cases.iter().enumerate() {
-                times[i].push(frame(barriers, clamp, window, card));
+            for (i, &(_, barriers, clamp, window, card, post_wait)) in cases.iter().enumerate() {
+                times[i].push(frame(barriers, clamp, window, card, post_wait));
             }
         }
         let median = |v: &[[f64; 3]], k: usize| {
@@ -489,7 +495,7 @@ fn bench_indirect_draw_barriers() {
                 median(&times[i], 2),
             );
         }
-        for (from, to) in [(0, 1), (2, 3), (3, 4), (2, 4), (1, 5), (4, 6)] {
+        for (from, to) in [(0, 1), (2, 3), (3, 4), (2, 4), (1, 5), (4, 6), (5, 7), (6, 8), (5, 9), (7, 10), (5, 10)] {
             let (a, b) = (median(&times[from], 0), median(&times[to], 0));
             eprintln!(
                 "  {} -> {}: GPU time {:+.1} %",

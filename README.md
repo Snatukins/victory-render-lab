@@ -138,6 +138,39 @@ The first run with this option records the pipeline descriptions for the
 next launch. The descriptions stay in the local cache. The RTX 4060 profile
 enables this by default. Pass `-WarmPipelines:$false` to skip it for one run.
 
+`-PrimePipelines` optionally creates up to 256 previously used, successfully
+warmed pipelines on the game's own D3D12 device before the title starts.
+Known long compilation stalls go first. `-PrimeLimit 128` selects a smaller trial.
+This adds startup time and retains the prepared pipelines for the run; it does
+not enable additional shader features or promise an FPS gain.
+
+Priming stops claiming work at 384 MiB of additional private memory, below
+1 GiB of free physical RAM or 2 GiB of commit headroom, or after 120 seconds. Driver
+calls already running finish first, so these are cooperative limits rather
+than hard ceilings. Deferred pipelines use the normal runtime compilation path.
+Advanced overrides through `-More` are `VICTORY_PRIME_WORKERS` (1-4),
+`VICTORY_PRIME_MEMORY_MB`, `VICTORY_PRIME_FREE_MB`, `VICTORY_PRIME_COMMIT_MB`,
+and `VICTORY_PRIME_SECONDS`. Priming remains opt-in on every profile. A 16 GB
+trial prepared and reused two pipelines but retained 616 MiB while driver
+calls were running; it has not established a performance improvement.
+
+The RTX 4060 profile also enables a one-thread clamp for single-record indirect
+commands and omits its redundant trailing global UAV wait. The leading input
+wait, scratch transitions, argument limits, and per-list work budget remain.
+`-Safe` keeps the regular path. For an explicit comparison use
+`-More @{VICTORY_INDIRECT_SINGLE_THREAD='0'; VICTORY_INDIRECT_POST_WAIT='1'}`.
+Per-thread diagnostic accounting removes a separate shared lock from recording
+threads. These changes do not invalidate the title's translated shader cache.
+See [the mid-tier test notes](docs/mid-tier-2026-11-28.md) for measured scope and limitations.
+The optional [sampled GPU profiler](docs/async-profile-2026-11-28.md) preserves
+asynchronous submission and documents the existing mip residency behavior.
+
+`-More @{VICTORY_TEXTURE_PASS_SINGLE='1'}` coalesces overlapping speculative
+texture sweeps of the same descriptor heap. Required material bakes continue
+to run and unserved textures stay queued. This CPU scheduling experiment is
+opt-in pending matching scene measurements; it does not raise texture detail
+or disable memory residency checks.
+
 When comparing warm-up times, `warm --used --batch-size 80` tests longer batches and
 `warm --used --normal-priority` tests normal worker priority. The defaults are
 40 pipelines per worker process and idle priority.

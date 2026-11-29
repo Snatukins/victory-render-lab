@@ -1466,6 +1466,8 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // NVIDIA's static-sampler table must be primed before any other roots.
+        crate::pipeline::samplers::prime(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -2017,6 +2019,7 @@ pub(crate) struct HostList {
     recording: Recording,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    has_prelude_uploads: std::sync::atomic::AtomicBool,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -2069,6 +2072,8 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    #[cfg(feature = "diagnostics")]
+    gpu_profile: OnceLock<std::sync::Arc<gpu_profile::Slot>>,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -3483,10 +3488,15 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    refresh_coverage: refresh_ranges::Coverage,
+    write_coverage: refresh_ranges::Coverage,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
     gpu_written: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// Direct GPU writes into imported title memory: retain the import until
+    /// retirement, without adding snapshots or copyback work.
+    in_place_writes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
@@ -3500,6 +3510,8 @@ struct Deferred {
     constant_snapshots: Vec<ID3D12Resource>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
+    /// Title uploads selected after submission-time staging refresh (NVIDIA fork).
+    prelude_uploads: Vec<crate::texture::PreludeUpload>,
     /// Last GPU source copied into each aliased host texture in this list.
     texture_aliases: std::collections::HashMap<usize, usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -3537,12 +3549,17 @@ fn mark_frame_preparations(runs: &[&HostList]) {
 }
 
 impl Deferred {
-    /// Title memory updated when these texture readbacks land.
+    /// Title memory unavailable to CPU consumers until this submission retires:
+    /// readbacks land there, while imported buffers are written directly by the GPU.
     fn readback_ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.backs
-            .iter()
+        self.backs.iter()
             .map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row))
             .chain(self.texture_backs.iter().map(crate::texback::Back::range))
+    }
+
+    fn title_write_ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.readback_ranges()
+            .chain(self.in_place_writes.iter().map(|(_, at, len)| (*at, at.saturating_add(*len))))
     }
 
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
@@ -3558,6 +3575,8 @@ impl Deferred {
     /// only replaces sources it overlaps. Deferred CPU writes invalidate them all.
     fn title_written(&mut self, placed: Option<(usize, usize)>) {
         self.refreshed.clear();
+        self.refresh_coverage.clear();
+        self.write_coverage.clear();
         self.gpu_written.clear();
         self.filled.clear();
         if let Some((address, len)) = placed {
@@ -3567,6 +3586,89 @@ impl Deferred {
             self.placed_constants.clear();
             self.constant_values.clear();
         }
+    }
+}
+
+impl Deferred {
+    /// Discard all recorded work after its final submission. Only empty CPU
+    /// work-buffer capacity can survive; readbacks stay alive until the old
+    /// native commands have been discarded by `HostList::reset`.
+    fn reset_bookkeeping(&mut self, reuse: bool) -> Vec<crate::texback::Back> {
+        let texture_backs = std::mem::take(&mut self.texture_backs);
+        let constant_write_version = self.constant_write_version.wrapping_add(1);
+        let mut next = Self::default();
+        if reuse {
+            let mut budget = reset_buffers::Budget::new(reset_buffers::PER_LIST_BYTES);
+            next.copies = budget.take(&mut self.copies);
+            next.kept = budget.take(&mut self.kept);
+            next.shared = budget.take(&mut self.shared);
+            next.frame_preparation = budget.take(&mut self.frame_preparation);
+            next.prelude_uploads = budget.take(&mut self.prelude_uploads);
+            next.writes = budget.take(&mut self.writes);
+            next.backs = budget.take(&mut self.backs);
+            next.back_wanted = budget.take(&mut self.back_wanted);
+            next.constant_snapshots = budget.take(&mut self.constant_snapshots);
+            next.placed_constants = budget.take(&mut self.placed_constants);
+            // `uploads` and `plane_uploads` deliberately remain with `self`:
+            // Deferred::drop accounts for them and returns their chunks.
+        }
+        *self = next;
+        self.constant_write_version = constant_write_version;
+        texture_backs
+    }
+}
+
+#[cfg(test)]
+mod reset_buffer_tests {
+    use super::*;
+
+    #[test]
+    fn reset_reuses_empty_capacity_but_releases_recorded_owners_and_state() {
+        let held = std::sync::Arc::new(17u8);
+        let weak = std::sync::Arc::downgrade(&held);
+        let mut deferred = Deferred::default();
+        deferred.copies = Vec::with_capacity(8);
+        let owner = held.clone();
+        deferred.copies.push(Step::Host(Box::new(move || { let _ = &owner; }), (0, 0)));
+        deferred.shared.push(held.clone());
+        deferred.bound.insert(1);
+        deferred.refreshed.insert((1, 2, 3));
+        deferred.gpu_written.insert((4, 5, 6));
+        deferred.texture_aliases.insert(7, 8);
+        deferred.filled.insert((9, 10), 11);
+        deferred.budget_zeroed = true;
+        deferred.indirect_readable = 12;
+        deferred.constant_write_version = u64::MAX;
+        let capacity = deferred.copies.capacity();
+        drop(held);
+        assert!(deferred.reset_bookkeeping(true).is_empty());
+        assert!(weak.upgrade().is_none(), "reuse must not extend any recorded owner's lifetime");
+        assert_eq!(deferred.copies.capacity(), capacity);
+        assert!(deferred.copies.is_empty());
+        assert!(deferred.bound.is_empty());
+        assert!(deferred.refreshed.is_empty());
+        assert!(deferred.gpu_written.is_empty());
+        assert!(deferred.texture_aliases.is_empty());
+        assert!(deferred.filled.is_empty());
+        assert!(!deferred.budget_zeroed);
+        assert_eq!(deferred.indirect_readable, 0);
+        assert_eq!(deferred.constant_write_version, 0);
+    }
+
+    #[test]
+    fn reset_off_and_oversized_work_buffers_keep_existing_release_behavior() {
+        for reuse in [false, true] {
+            let mut deferred = Deferred::default();
+            deferred.copies = Vec::with_capacity(reset_buffers::PER_LIST_BYTES);
+            deferred.constant_write_version = 41;
+            assert!(deferred.reset_bookkeeping(reuse).is_empty());
+            assert_eq!(deferred.copies.capacity(), 0);
+            assert_eq!(deferred.constant_write_version, 42);
+        }
+        let mut deferred = Deferred::default();
+        deferred.copies = Vec::with_capacity(8);
+        let _ = deferred.reset_bookkeeping(false);
+        assert_eq!(deferred.copies.capacity(), 0);
     }
 }
 
@@ -3633,18 +3735,34 @@ pub(crate) fn late() -> bool {
 fn late_stage() -> u8 {
     static STAGE: OnceLock<u8> = OnceLock::new();
     *STAGE.get_or_init(|| {
-        if std::env::var_os("VICTORY_GPU_TIMING").is_some() {
-            return 0;
-        }
-        match std::env::var("VICTORY_LATE_WAIT").as_deref() {
-            Ok("1") => 1,
-            Ok("2") => 2,
-            Ok("3") => 3,
-            // The relay alone: on top of stage 3.
-            Err(_) if crate::shadow::relay() => 3,
-            _ => 0,
-        }
+        #[cfg(feature = "diagnostics")]
+        let legacy_timing = timing();
+        #[cfg(not(feature = "diagnostics"))]
+        let legacy_timing = false;
+        late_stage_settings(legacy_timing, std::env::var("VICTORY_LATE_WAIT").ok().as_deref(), crate::shadow::relay)
     })
+}
+
+fn late_stage_settings(legacy_timing: bool, value: Option<&str>, relay: impl FnOnce() -> bool) -> u8 {
+    if legacy_timing { return 0; }
+    match value {
+        Some("1") => 1, Some("2") => 2, Some("3") => 3,
+        None if relay() => 3,
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod late_timing_policy_tests {
+    use super::*;
+    #[test]
+    fn disabled_legacy_timing_preserves_async_submission_policy() {
+        assert_eq!(late_stage_settings(false, Some("3"), || panic!("explicit setting")), 3);
+        assert_eq!(late_stage_settings(false, None, || true), 3);
+        assert_eq!(late_stage_settings(false, Some("0"), || panic!("explicit off")), 0);
+        assert_eq!(late_stage_settings(true, Some("3"), || panic!("legacy mode")), 0);
+        assert_eq!(late_stage_settings(false, None, || false), 0);
+    }
 }
 
 /// Stage 2 of [`late`] (`VICTORY_LATE_WAIT=2`): point 3 of its list is no
@@ -3941,8 +4059,11 @@ struct Sent {
     back: Vec<Declared>,
     /// What was taken off it to be done on the card.
     own: Option<card_steps::Taken>,
-    /// Title-memory ranges written when its shader textures are copied back.
-    texture_back_ranges: Vec<(usize, usize)>,
+    /// Title-memory ranges written directly by the GPU or by texture readback.
+    title_write_ranges: Vec<(usize, usize)>,
+    /// Direct GPU sources are distinct from data that only arrives on CPU landing.
+    direct_writes: Vec<Declared>,
+    readback_write_ranges: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
 }
@@ -4005,7 +4126,10 @@ struct Flight {
     back: Vec<Declared>,
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
-    texture_back_ranges: Vec<(usize, usize)>,
+    title_write_ranges: Vec<(usize, usize)>,
+    /// Direct GPU sources are distinct from data that only arrives on CPU landing.
+    direct_writes: Vec<Declared>,
+    readback_write_ranges: Vec<(usize, usize)>,
 }
 
 /// One thing in the line of what waits for the card, in order. (A flight
@@ -4517,7 +4641,7 @@ pub(crate) fn join_blocked<'a>(ahead: impl Iterator<Item = &'a HostList>, next: 
     for list in &ahead {
         let deferred = list.deferred();
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
-        written.extend(deferred.readback_ranges());
+        written.extend(deferred.title_write_ranges());
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
@@ -5282,6 +5406,8 @@ pub(crate) mod indirects;
 mod panel;
 mod place;
 pub(crate) mod rec;
+mod refresh_ranges;
+mod reset_buffers;
 mod send;
 mod upq;
 pub(crate) use send::{goes_as_words, words_under};
@@ -5293,6 +5419,8 @@ mod traffic;
 pub(crate) mod upcheck;
 #[cfg(feature = "diagnostics")]
 mod stamps;
+#[cfg(feature = "diagnostics")]
+pub(crate) mod gpu_profile;
 #[cfg(feature = "diagnostics")]
 pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
 
@@ -5339,14 +5467,92 @@ mod late_tests {
         let consumer = host.new_list().unwrap();
         let mut taken = [0u8; 16];
         consumer.defer_copy(taken.as_mut_ptr(), title[32..].as_ptr(), taken.len());
-        assert_eq!(blocked_by(&sent.texture_back_ranges, &[&consumer], false), Some(WHY_READ));
-        assert_eq!(sent.texture_back_ranges, [(title.as_ptr() as usize, title.as_ptr() as usize + 48)]);
+        assert_eq!(blocked_by(&sent.title_write_ranges, &[&consumer], false), Some(WHY_READ));
+        assert_eq!(sent.title_write_ranges, [(title.as_ptr() as usize, title.as_ptr() as usize + 48)]);
         read_backs(&producer, &mut crate::texback::Scratch::default());
         assert_eq!(title[..16], [0x5a; 16]);
         assert_eq!(title[16..32], [0; 16]);
         assert_eq!(title[32..48], [0x5a; 16]);
         consumer.close();
         eprintln!("the pending texture readback blocked a later CPU copy");
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device with imported-heap support; run explicitly"]
+    fn imported_gpu_writes_block_cpu_uploads_without_snapshot_or_copyback() {
+        use super::*;
+        use std::sync::Arc;
+        use windows_sys::Win32::System::Memory as mem;
+        let host = host().expect("native imported-memory test requires a D3D12 device");
+        const SIZE: usize = 65536;
+        // SAFETY: allocate and retain committed test memory through all GPU uses.
+        let base = unsafe { mem::VirtualAlloc(std::ptr::null(), SIZE, mem::MEM_RESERVE | mem::MEM_COMMIT,
+            mem::PAGE_READWRITE).cast::<u8>() };
+        assert!(!base.is_null());
+        let start = base as usize;
+        let placed = crate::inplace::place_part(&host.device, start as u64, SIZE as u64)
+            .unwrap_or_else(|e| panic!("import failed: {e:?}"));
+        let buffer = placed.buffer.clone();
+        let shadow = crate::shadow::Shadow::imported_for_test(placed, start as u64, SIZE as u64);
+        let producer = host.new_list().unwrap();
+        let (upload, data) = host.upload_buffer(512).unwrap();
+        // SAFETY: live 512-byte mapping and valid copy ranges on an open list.
+        unsafe {
+            base.write_bytes(0x11, SIZE);
+            data.write_bytes(0xa5, 512);
+            producer.list.CopyBufferRegion(&buffer, 32, &upload, 0, 16);
+        }
+        shadow.gpu_writes(&producer, (start + 32) as u64, 16);
+        shadow.gpu_writes(&producer, (start + 32) as u64, 16);
+        shadow.gpu_writes(&producer, (start + SIZE - 8) as u64, 64);
+        let ranges: Vec<_> = producer.deferred().title_write_ranges().collect();
+        assert_eq!(ranges, [(start + 32, start + 48), (start + SIZE - 8, start + SIZE)]);
+        assert!(declared_writes(&[&producer]).is_empty(), "direct writes must never enter copyback");
+        assert!(!shadow.writes_pending(), "direct writes must not create snapshot state");
+
+        let consumer = host.new_list().unwrap();
+        let mut taken = [0u8; 16];
+        consumer.defer_copy(taken.as_mut_ptr(), (start + 32) as *const u8, taken.len());
+        assert_eq!(blocked_by(&ranges, &[&consumer], false), Some(WHY_READ));
+        assert!(matches!(join_blocked(std::iter::once(&producer), &[&consumer]), Some(JoinStop::CpuCopy)));
+        let fill = host.new_list().unwrap();
+        fill.deferred().copies.push(Step::Fill(taken.as_mut_ptr() as usize, start + 40, 8, None));
+        assert_eq!(blocked_by(&ranges, &[&fill], false), Some(WHY_READ));
+        assert!(matches!(join_blocked(std::iter::once(&producer), &[&fill]), Some(JoinStop::EarlierWrite)));
+        let unrelated = host.new_list().unwrap();
+        unrelated.defer_copy(taken.as_mut_ptr(), (start + 64) as *const u8, 16);
+        assert_eq!(blocked_by(&ranges, &[&unrelated], false), None);
+
+        // Reset retires the imported owner and every old direct-write range.
+        let mut recorded = Deferred::default();
+        recorded.in_place_writes.push((Arc::clone(&shadow), start + 32, 16));
+        let _ = recorded.reset_bookkeeping(true);
+        assert!(recorded.title_write_ranges().next().is_none());
+        assert!(recorded.in_place_writes.is_empty());
+        producer.close();
+        let (submitted, sent) = host.submit(&[&producer], &[], true, None, None).ahead.unwrap();
+        assert_eq!(sent.title_write_ranges, ranges);
+        assert!(sent.back.is_empty());
+        // SAFETY: wait for this submission before reading imported memory or releasing its owners.
+        unsafe {
+            host.fence.SetEventOnCompletion(*submitted, host.event).unwrap();
+            assert_eq!(WaitForSingleObject(host.event, INFINITE).0, 0);
+            assert_eq!(std::slice::from_raw_parts(base.add(32), 16), &[0xa5; 16]);
+            assert_eq!(*base.add(31), 0x11);
+            assert_eq!(*base.add(48), 0x11);
+        }
+        if let Some(plan) = sent.card { host.card_done(plan); }
+        if let Some(own) = sent.own { own.landed(); }
+        drop(submitted);
+        for list in [&consumer, &fill, &unrelated] { list.close(); }
+        drop((producer, consumer, fill, unrelated, shadow, buffer, upload));
+        let released = (0..100).any(|_| {
+            // SAFETY: all GPU references have completed and been released.
+            if unsafe { mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE) } != 0 { return true; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            false
+        });
+        assert!(released, "imported test allocation remained pinned after retirement");
     }
 
     /// Copies join only when both ends continue and the whole does not
@@ -5755,6 +5961,7 @@ impl Host {
                 list: rec::Rec::new(list),
                 recording: Recording::open(),
                 deferred: Mutex::default(),
+                has_prelude_uploads: std::sync::atomic::AtomicBool::new(false),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
@@ -5773,6 +5980,8 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                gpu_profile: OnceLock::new(),
             })
         }
     }
@@ -6684,7 +6893,7 @@ impl Host {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
                     ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
-                    ranges.extend(flight.texture_back_ranges.iter().copied());
+                    ranges.extend(flight.title_write_ranges.iter().copied());
                 }
             }
             join_ranges(written, ranges);
@@ -6931,7 +7140,7 @@ impl Host {
                 sent.back
                     .iter()
                     .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.texture_back_ranges.iter().copied()),
+                    .chain(sent.title_write_ranges.iter().copied()),
             );
             *flying += order.len();
             *target = *submitted;
@@ -6943,7 +7152,9 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
-                texture_back_ranges: sent.texture_back_ranges,
+                title_write_ranges: sent.title_write_ranges,
+                direct_writes: sent.direct_writes,
+                readback_write_ranges: sent.readback_write_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
@@ -6998,7 +7209,7 @@ impl Host {
                 sent.back
                     .iter()
                     .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.texture_back_ranges.iter().copied()),
+                    .chain(sent.title_write_ranges.iter().copied()),
             );
             *flying += 1;
             *target = *submitted;
@@ -7010,7 +7221,9 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
-                texture_back_ranges: sent.texture_back_ranges,
+                title_write_ranges: sent.title_write_ranges,
+                direct_writes: sent.direct_writes,
+                readback_write_ranges: sent.readback_write_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
@@ -7103,6 +7316,8 @@ impl Host {
                     )
                 };
                 self.verify_texture_readback_fence(*submitted, report_removed);
+                #[cfg(feature = "diagnostics")]
+                gpu_profile::completed_locked(self);
                 let gpu = waiting.elapsed();
                 LATE_STATS[12].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
                 LATE_WAITED[why.min(10)].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -7438,7 +7653,8 @@ impl Host {
         for (_run, list) in runs.iter().enumerate() {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude() {
+            let uploads = list.prelude_uploads(&mut batch);
+            if let Some(prelude) = list.prelude(&uploads) {
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(prelude));
@@ -7547,12 +7763,16 @@ impl Host {
                 compare_at
             };
             // SAFETY: closed lists; the fence is ours.
+            #[cfg(feature = "diagnostics")]
+            let profile_submission = gpu_profile::Submission::begin(runs);
             let signalled = unsafe {
                 for batch in submission_batches(&lists, &firsts, &parts, compare_at) {
                     self.queue.ExecuteCommandLists(batch);
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
+            #[cfg(feature = "diagnostics")]
+            profile_submission.finish(signalled.as_ref().ok().map(|_| *submitted));
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
@@ -7565,9 +7785,22 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
-            let mut texture_back_ranges = Vec::new();
+            let mut title_write_ranges = Vec::new();
+            let mut readback_write_ranges = Vec::new();
+            let mut direct_writes: Vec<Declared> = Vec::new();
+            let mut positions: ByCopy<usize> = ByCopy::default();
             for list in runs {
-                texture_back_ranges.extend(list.deferred().readback_ranges());
+                let deferred = list.deferred();
+                title_write_ranges.extend(deferred.title_write_ranges());
+                readback_write_ranges.extend(deferred.readback_ranges());
+                for (shadow, at, len) in &deferred.in_place_writes {
+                    let key = std::sync::Arc::as_ptr(shadow) as usize;
+                    let index = *positions.entry(key).or_insert_with(|| {
+                        direct_writes.push((shadow.clone(), Vec::new()));
+                        direct_writes.len() - 1
+                    });
+                    join_ranges(&mut direct_writes[index].1, [(*at, at.saturating_add(*len))]);
+                }
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
@@ -7579,7 +7812,9 @@ impl Host {
                 card,
                 back,
                 own,
-                texture_back_ranges,
+                title_write_ranges,
+                direct_writes,
+                readback_write_ranges,
                 writes,
             };
             working(was_working);
@@ -7614,6 +7849,8 @@ impl Host {
         for (_i, &(group, _kind)) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
+            #[cfg(feature = "diagnostics")]
+            let profile_submission = gpu_profile::Submission::begin(runs);
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 self.queue.ExecuteCommandLists(group);
@@ -7627,6 +7864,8 @@ impl Host {
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp);
+                #[cfg(feature = "diagnostics")]
+                profile_submission.finish(waited.as_ref().ok().map(|_| *submitted));
                 match waited {
                     Ok(()) => {
                         working(false);
@@ -7640,6 +7879,8 @@ impl Host {
                 }
             }
             self.verify_texture_readback_fence(*submitted, report_removed);
+            #[cfg(feature = "diagnostics")]
+            gpu_profile::completed_locked(self);
             // With timing on, record each list's time to signal separately.
             // For title lists, also add their commands' times by pipeline.
             #[cfg(feature = "diagnostics")]
@@ -8152,6 +8393,8 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        gpu_profile::close(&self.gpu_profile, &self.list);
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -8209,14 +8452,8 @@ impl HostList {
             }
         }
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let texture_backs = {
-            let mut deferred = self.deferred();
-            let texture_backs = std::mem::take(&mut deferred.texture_backs);
-            let constant_write_version = deferred.constant_write_version.wrapping_add(1);
-            *deferred = Deferred::default();
-            deferred.constant_write_version = constant_write_version;
-            texture_backs
-        };
+        let texture_backs = self.deferred().reset_bookkeeping(reset_buffers::enabled());
+        self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8224,6 +8461,8 @@ impl HostList {
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        #[cfg(feature = "diagnostics")]
+        gpu_profile::reset(&self.gpu_profile);
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
@@ -8545,7 +8784,7 @@ impl HostList {
     /// states become those the list ends with. For depth textures with a
     /// colour twin it first copies the side the list uses as it finds it
     /// from the other, if a list submitted earlier left it behind.
-    fn prelude(&self) -> Option<ID3D12CommandList> {
+    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -8600,13 +8839,45 @@ impl HostList {
                 }
             }
         }
+        // The uploads decided at submission: each host copy to the copy
+        // destination state, and from there to the state the list starts
+        // with (back to its real state if the list does not use it).
+        let mut aliasing = Vec::new();
+        for (upload, first_upload) in uploads {
+            let copy = &upload.copy;
+            let key = std::sync::Arc::as_ptr(copy) as usize;
+            // A texture cut from a block may lie where another did: what the
+            // card holds of that one is done with before the first upload
+            // into this one.
+            if *first_upload && crate::pool::on() {
+                aliasing.push(D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                            pResourceBefore: std::mem::ManuallyDrop::new(None),
+                            // SAFETY: a borrowed pointer the barrier never releases.
+                            pResourceAfter: unsafe { std::mem::transmute_copy(&copy.texture) },
+                        }),
+                    },
+                });
+            }
+            let real = copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
+            if real != COPY_DEST {
+                to_copy.push(transition(&copy.texture, host_state(real), host_state(COPY_DEST)));
+                if !states.contains_key(&key) {
+                    barriers.push(transition(&copy.texture, host_state(COPY_DEST), host_state(real)));
+                }
+            }
+            copying.insert(key, COPY_DEST);
+        }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && syncs.is_empty() {
+        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
         self.prelude
@@ -8615,12 +8886,14 @@ impl HostList {
                 let recorded = unsafe {
                     allocator.Reset().and_then(|()| {
                         list.Reset(allocator, None)?;
+                        if !aliasing.is_empty() { list.ResourceBarrier(&aliasing); }
                         if !to_copy.is_empty() {
                             list.ResourceBarrier(&to_copy);
                         }
                         for (depth, twin, colour) in &syncs {
                             record_twin_copy(list, &depth.texture, twin, *colour);
                         }
+                        for (upload, _) in uploads { upload.record(list); }
                         if !barriers.is_empty() {
                             list.ResourceBarrier(&barriers);
                         }
@@ -8653,6 +8926,20 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
+        if gpu_profile::on() {
+            let text = std::cell::LazyCell::new(what);
+            self.profile_marker(|| (*text).clone());
+            self.note_legacy(|| (*text).clone(), range);
+        } else { self.note_legacy(what, range); }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn profile_marker(&self, what: impl FnOnce() -> String) {
+        if gpu_profile::on() { gpu_profile::marker(&self.gpu_profile, &self.list, what); }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn note_legacy(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
         if !dred_on() {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
@@ -8810,13 +9097,24 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        self.defer_refresh_with_coverage(shadow, address, len, refresh_ranges::enabled());
+    }
+
+    fn defer_refresh_with_coverage(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+        coverage: bool,
+    ) {
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
-            deferred
-                .copies
-                .push(Step::Refresh(shadow.clone(), address, len));
-        }
+        let copy = std::sync::Arc::as_ptr(shadow) as usize;
+        let needed = if coverage {
+            deferred.refresh_coverage.request(copy, address, len)
+        } else {
+            deferred.refreshed.insert((copy, address, len))
+        };
+        if needed { deferred.copies.push(Step::Refresh(shadow.clone(), address, len)); }
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
@@ -8830,12 +9128,61 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        self.defer_gpu_write_with_coverage(shadow, address, len, refresh_ranges::enabled());
+    }
+
+    fn defer_gpu_write_with_coverage(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+        coverage: bool,
+    ) {
         let mut deferred = self.deferred();
         deferred.forget_placed_constants(address, len);
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.gpu_written.insert(key) || !declare_once() {
-            deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+        let copy = std::sync::Arc::as_ptr(shadow) as usize;
+        let needed = if coverage {
+            deferred.write_coverage.request(copy, address, len)
+        } else {
+            deferred.gpu_written.insert((copy, address, len))
+        };
+        if needed || !declare_once() {
+            if shadow.in_place() {
+                deferred.in_place_writes.push((shadow.clone(), address, len));
+            } else {
+                deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+            }
         }
+    }
+
+    /// [`HostList::defer_texture`] of a texture whose upload the list's
+    /// prelude records if the check finds it due
+    /// (`crate::texture::prelude_uploads`; [`HostList::prelude_uploads`]).
+    pub(crate) fn defer_prelude_upload(&self, upload: crate::texture::PreludeUpload) {
+        self.has_prelude_uploads.store(true, Ordering::Relaxed);
+        let mut deferred = self.deferred();
+        deferred.copies.push(Step::Texture(upload.staging()));
+        deferred.prelude_uploads.push(upload);
+    }
+
+    /// At submission, after the list's steps: the textures whose upload its
+    /// prelude records, each with whether it is the first upload into its
+    /// host copy. Their staging buffers are refreshed first (those the
+    /// submission's steps left pending). Ported from
+    /// Belobug/VIctory-Belobug-AMD 5d6bd84.
+    fn prelude_uploads(&self, batch: &mut Batch) -> Vec<(crate::texture::PreludeUpload, bool)> {
+        if !self.has_prelude_uploads.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let waiting = self.deferred().prelude_uploads.clone();
+        if waiting.is_empty() {
+            return Vec::new();
+        }
+        batch.refresh_textures();
+        waiting
+            .into_iter()
+            .filter_map(|upload| upload.finish_refresh().map(|first| (upload, first)))
+            .collect()
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
@@ -11087,6 +11434,32 @@ struct Meter {
     logged: std::time::Instant,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+    /// Diagnostics: when the last frame was presented, and the gaps (ms) of this second's frames.
+    #[cfg(feature = "diagnostics")]
+    last_frame: std::time::Instant,
+    #[cfg(feature = "diagnostics")]
+    frame_gaps: Vec<f32>,
+}
+
+/// Diagnostics: one line when a second held a frame over twice its median or over 500 ms, so a
+/// hitch can be told from a slow scene and matched with the lines of that second.
+#[cfg(feature = "diagnostics")]
+fn log_stutter(gaps: &mut Vec<f32>) {
+    if gaps.len() >= 3 {
+        let mut sorted = gaps.clone();
+        sorted.sort_by(f32::total_cmp);
+        let median = sorted[sorted.len() / 2];
+        let longest = sorted[sorted.len() - 1];
+        let over = gaps.iter().filter(|&&g| g > 2.0 * median).count();
+        let long = gaps.iter().filter(|&&g| g > 500.0).count();
+        if over > 0 || long > 0 {
+            tracing::info!(
+                "stutter: {} frames in the last second, median {median:.0} ms, longest {longest:.0} ms, {over} over twice the median, {long} over 500 ms",
+                gaps.len()
+            );
+        }
+    }
+    gaps.clear();
 }
 
 impl Meter {
@@ -11096,6 +11469,10 @@ impl Meter {
             last_present: windows::Win32::Foundation::S_OK,
             since: now,
             frames: 0,
+            #[cfg(feature = "diagnostics")]
+            last_frame: now,
+            #[cfg(feature = "diagnostics")]
+            frame_gaps: Vec::new(),
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
@@ -11134,11 +11511,16 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
+            let at = std::time::Instant::now();
+            self.frame_gaps.push(at.duration_since(self.last_frame).as_secs_f32() * 1000.0);
+            self.last_frame = at;
         }
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        log_stutter(&mut self.frame_gaps);
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
@@ -11200,6 +11582,8 @@ impl Meter {
                 }
             }
             {
+                crate::texture::changes::report();
+                crate::pipeline::writes::report();
                 let [own, asking, still, all] =
                     [0, 1, 2, 3].map(|i| crate::texture::REFRESH_WAITS[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
                 if all >= 1.0 {
@@ -12568,7 +12952,7 @@ mod refresh_tests {
 
     /// Title memory for the tests (never given back: copies of it stay in
     /// the guards): write-watched, or a view of a section.
-    fn title(len: usize, view: bool) -> usize {
+    pub(super) fn title(len: usize, view: bool) -> usize {
         // SAFETY: plain allocations.
         let at = unsafe {
             if view {
@@ -12632,7 +13016,7 @@ mod refresh_tests {
         }
     }
 
-    fn memory(len: usize) -> *mut u8 {
+    pub(super) fn memory(len: usize) -> *mut u8 {
         // SAFETY: a plain allocation.
         unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast() }
     }
@@ -13488,5 +13872,78 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+}
+
+#[cfg(test)]
+mod recording_coverage_tests {
+    use super::*;
+    #[test]
+    fn contained_refreshes_and_write_declarations_reset_after_title_copies() {
+        let Some(host) = host() else { return };
+        for coverage in [false, true] {
+            let list = host.new_list().unwrap();
+            let mut bytes = vec![0u8; 16384];
+            let start = bytes.as_ptr() as usize;
+            let shadow = crate::shadow::Shadow::unbacked(start as u64, bytes.as_mut_ptr(), bytes.len() as u64, false);
+            list.defer_refresh_with_coverage(&shadow, start, 8192, coverage);
+            list.defer_gpu_write_with_coverage(&shadow, start, 8192, coverage);
+            list.defer_refresh_with_coverage(&shadow, start + 32, 256, coverage);
+            list.defer_gpu_write_with_coverage(&shadow, start + 32, 256, coverage);
+            let counts = || {
+                let deferred = list.deferred();
+                (deferred.copies.iter().filter(|s| matches!(s, Step::Refresh(..))).count(),
+                 deferred.copies.iter().filter(|s| matches!(s, Step::GpuWrite(..))).count())
+            };
+            let before = if coverage { (1, 1) } else { (2, 2) };
+            assert_eq!(counts(), before);
+            list.defer_raw_copy(start, start + 12000, 4);
+            list.defer_refresh_with_coverage(&shadow, start + 32, 256, coverage);
+            list.defer_gpu_write_with_coverage(&shadow, start + 32, 256, coverage);
+            assert_eq!(counts(), (before.0 + 1, before.1 + 1));
+            list.close();
+            drop(list); drop(shadow); drop(bytes);
+        }
+    }
+}
+
+#[cfg(test)]
+mod coverage_byte_tests {
+    use super::*;
+    #[test]
+    fn deferred_copy_invalidates_coverage_and_updates_the_same_title_bytes() {
+        let _one = crate::watch::one_asking_test();
+        let Some(host) = host() else { return };
+        let len = 2 * crate::watch::PAGE;
+        for coverage in [false, true] {
+            let region = super::refresh_tests::title(len, false);
+            let data = super::refresh_tests::memory(len);
+            // SAFETY: two private test allocations, kept for this process.
+            unsafe {
+                std::ptr::write_bytes(region as *mut u8, 0x12, len / 2);
+                std::ptr::write_bytes((region + len / 2) as *mut u8, 0x7c, len / 2);
+                std::ptr::write_bytes(data, 0, len);
+            }
+            let shadow = crate::shadow::Shadow::unbacked(region as u64, data, len as u64, false);
+            let list = host.new_list().unwrap();
+            list.defer_refresh_with_coverage(&shadow, region, len / 2, coverage);
+            list.defer_refresh_with_coverage(&shadow, region + 64, 128, coverage);
+            list.defer_raw_copy(region + 64, region + len / 2, 128);
+            list.defer_refresh_with_coverage(&shadow, region + 64, 128, coverage);
+            let mut batch = Batch::default();
+            list.run_deferred(&mut batch, &[], |_| false);
+            batch.flush(None);
+            // SAFETY: submission-time CPU work has finished; these ranges
+            // are in the allocations above. No GPU/title thread writes them.
+            unsafe {
+                let actual = std::slice::from_raw_parts(data, len / 2);
+                let title = std::slice::from_raw_parts(region as *const u8, len / 2);
+                assert_eq!(actual, title, "coverage={coverage}");
+                assert!(actual[64..192].iter().all(|&v| v == 0x7c));
+                assert!(actual[..64].iter().all(|&v| v == 0x12));
+                assert!(actual[192..].iter().all(|&v| v == 0x12));
+            }
+            list.close();
+        }
     }
 }

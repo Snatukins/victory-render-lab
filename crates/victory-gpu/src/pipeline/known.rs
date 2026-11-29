@@ -30,6 +30,7 @@ use windows::core::PCSTR;
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+pub use super::make::{PrimeLimits, PrimeReport};
 
 mod writer;
 
@@ -284,6 +285,12 @@ fn matches_skip_list(entry: &[u8], skips: &[String]) -> bool {
     })
 }
 
+/// Available physical memory, commit headroom and total physical memory, in bytes.
+/// Offline preparation uses the same Windows counters as runtime admission.
+pub fn warm_memory() -> Option<(u64, u64, u64)> {
+    crate::host::ram_sample().map(|(_, _, free, commit, total, _)| (free, commit, total))
+}
+
 /// What a driver's cached pipelines depend on besides the title's: the
 /// translator with its settings, and the driver.
 pub fn fingerprint() -> String {
@@ -292,7 +299,15 @@ pub fn fingerprint() -> String {
     if let Some(host) = crate::host::host() {
         h.update(&host.driver().to_le_bytes());
     }
+    h.update(&super::samplers::order());
     h.finalize().to_hex()[..16].to_owned()
+}
+
+/// Prepare access metadata from the recorded containers without creating a
+/// device, recompiling DXIL or building driver pipelines. Cached proofs survive
+/// restarts and repeated passes skip them. A missing proof keeps full tracking.
+pub fn prepare_buffer_proofs(dir:&Path, limit:usize, budget:std::time::Duration) -> io::Result<super::writes::ProofReport> {
+    super::writes::prepare_recorded(&dir.join(SHADERS),dir,limit,budget)
 }
 
 /// The translations of earlier runs are in `dir` (the pipeline library is
@@ -340,6 +355,34 @@ fn requested_pipelines(dir: &Path, which: &[WarmRecipe<'_>]) -> io::Result<Vec<V
 pub fn make(
     dir: &Path, which: &[WarmRecipe<'_>], mut each: impl FnMut(usize, Option<(f64, bool)>),
 ) -> io::Result<()> {
+    with_recipes(dir, which, |recipe, shaders, graphics| {
+        each(recipe.index, None);
+        let began = std::time::Instant::now();
+        let made = HostPipeline::new(&shaders, graphics.as_deref()).is_some();
+        each(recipe.index, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+        Ok(())
+    })
+}
+
+/// Prepare previously warmed pipelines on the device that will render them.
+pub fn prime(dir: &Path, which: &[WarmRecipe<'_>], jobs: usize, limits: PrimeLimits) -> io::Result<PrimeReport> {
+    let mut pipelines = Vec::with_capacity(which.len());
+    with_recipes(dir, which, |recipe, shaders, graphics| {
+        let pipeline = super::make::Pending::new(shaders, graphics);
+        if pipeline.key() != recipe.key {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "pipeline recipe no longer matches its key"));
+        }
+        pipelines.push(pipeline);
+        Ok(())
+    })?;
+    Ok(super::make::prime(pipelines, jobs, limits))
+}
+
+fn with_recipes(
+    dir: &Path,
+    which: &[WarmRecipe<'_>],
+    mut visit: impl FnMut(&WarmRecipe<'_>, Vec<Arc<Shader>>, Option<Box<GraphicsState>>) -> io::Result<()>,
+) -> io::Result<()> {
     let entries = requested_pipelines(dir, which)?;
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
@@ -354,16 +397,13 @@ pub fn make(
         Some(bytes)
     };
     for (recipe, entry) in which.iter().zip(&entries) {
-        let began = std::time::Instant::now();
         let (shaders, graphics) = parse(entry, &mut read).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("pipeline recipe {} ({}) or its shader data is incomplete or invalid", recipe.index, recipe.key),
             )
         })?;
-        each(recipe.index, None);
-        let made = HostPipeline::new(&shaders, graphics.as_deref()).is_some();
-        each(recipe.index, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+        visit(recipe, shaders, graphics)?;
     }
     Ok(())
 }

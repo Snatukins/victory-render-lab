@@ -130,10 +130,10 @@ enum Command {
     /// `VICTORY_WARM_BAD=0` ignores the quarantine in `warm-bad.txt`.
     #[cfg(windows)]
     Warm {
-        /// Processes at once (default: two thirds of the logical cores).
+        /// Processes at once (default: one on <=20 GiB RAM; otherwise at most four).
         #[arg(long, value_parser = parse_jobs)]
         jobs: Option<usize>,
-        /// Pipelines per process (default: 40). Keep batches within the Windows command-line limit.
+        /// Pipelines per process (default: 8). Keep batches within the Windows command-line limit.
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..=256))]
         batch_size: Option<u16>,
         /// Use normal Windows priority for the workers (default: idle).
@@ -151,6 +151,16 @@ enum Command {
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
+    },
+    /// Prepare persistent buffer-write metadata offline, without GPU pipelines.
+    #[cfg(windows)]
+    BufferProofs {
+        /// Recorded shader containers to scan at most; repeated passes reuse proofs.
+        #[arg(long, default_value_t = 10000)]
+        limit: usize,
+        /// Stop scanning after this elapsed-time window (an active shader finishes).
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=600))]
+        seconds: u64,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -253,6 +263,8 @@ fn main() -> Result<()> {
         Command::Warm { jobs, batch_size, normal_priority, limit, again, used, these } => {
             warm::run(jobs, batch_size, normal_priority, limit, again, used, these)
         }
+        #[cfg(windows)]
+        Command::BufferProofs { limit, seconds } => warm::buffer_proofs(limit, seconds),
         Command::Run {
             exe,
             unimplemented,

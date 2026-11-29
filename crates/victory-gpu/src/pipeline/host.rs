@@ -568,6 +568,7 @@ impl HostPipeline {
                     });
                 }
             }
+            super::samplers::know(&t.static_samplers);
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
@@ -594,7 +595,15 @@ impl HostPipeline {
                 return None;
             }
         };
-        let use_library = samplers.is_empty() || super::library::allows_static_samplers(host);
+        let places = if samplers.is_empty() {
+            None
+        } else {
+            let all: Vec<_> = stages.iter().filter_map(|(s, _)| s.translated())
+                .flat_map(|t| t.host.static_samplers.iter().copied()).collect();
+            super::samplers::primed_places(&all)
+        };
+        let use_library = samplers.is_empty() || super::library::allows_static_samplers(host, places.is_some());
+        let keyed = |name| super::library::with_sampler_places(name, places.as_deref());
         let code = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -611,7 +620,7 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = keyed(super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], ""));
             let made = super::library::pipeline(
                 use_library.then_some(name.as_str()),
                 // SAFETY: the description points at live data.
@@ -668,12 +677,12 @@ impl HostPipeline {
             // load from the library without one (see `mesh_pipeline`); a
             // new name keeps such entries, stored before, from being
             // looked up again.
-            let name = super::library::name(
+            let name = keyed(super::library::name(
                 "mesh triangles",
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1))],
                 &state,
-            );
+            ));
             let pso = match mesh_pipeline(
                 &host.device, &root, code(0), code(1), g, depth_bounds,
                 use_library.then_some(name.as_str()),
@@ -750,7 +759,7 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own in the
         // library; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
+        let name = |gs: Option<&Vec<u8>>| keyed(match gs {
             Some(gs) => super::library::name(
                 "graphics rectangles",
                 &root_blob,
@@ -763,7 +772,7 @@ impl HostPipeline {
                 &[&code_bytes(&code(0)), &code_bytes(&code(1))],
                 &state,
             ),
-        };
+        });
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             let library_name = use_library.then_some(name);
             if depth_bounds {

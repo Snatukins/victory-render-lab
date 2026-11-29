@@ -33,6 +33,8 @@ mod texstore;
 mod capture;
 #[cfg(windows)]
 mod compose;
+#[cfg(windows)]
+pub mod bcpack;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;

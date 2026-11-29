@@ -3526,6 +3526,8 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             open(&g, at, end);
         }
     }
+    // Data has landed, including writes through physical-page aliases.
+    crate::texture::changes::note(at, len);
     // A placed texture there changed with no descriptor written.
     crate::descriptor::host::page_written(at, len);
 }
@@ -3796,6 +3798,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::texture::changes::note(at, len);
     crate::texback::remapped(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
 }

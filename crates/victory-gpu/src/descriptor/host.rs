@@ -691,6 +691,14 @@ pub(crate) enum Rule {
 /// none starts closer than 0x2000 to the one before it.)
 const HEAD: u64 = 4096;
 
+/// Adapted from VIctory-NVIDIA 71add4c9: a packed texture has no
+/// exclusive head beyond its own end. Adjacent 256-byte colour tables
+/// must not invalidate one another merely because they share a page.
+fn heads_meet(a: u64, a_end: u64, b: u64, b_end: u64) -> bool {
+    let (low, low_end, high) = if a <= b { (a, a_end, b) } else { (b, b_end, a) };
+    high < low.saturating_add(HEAD.min(low_end.saturating_sub(low)))
+}
+
 impl Spans {
     /// The bytes of title memory a placed texture with the resource
     /// description `desc` takes (`crate::resource::placed_bytes`).
@@ -728,7 +736,7 @@ impl Spans {
             return Vec::new();
         }
         self.forget(index);
-        if end <= start {
+        if end <= start || start == 0 {
             return Vec::new();
         }
         let rule = self.rule;
@@ -737,6 +745,7 @@ impl Spans {
             Rule::Start => self
                 .by_start
                 .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
+                .filter(|&(&at, span)| heads_meet(at, span.0, start, end))
                 .map(|(at, _)| *at)
                 .collect(),
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
@@ -1094,6 +1103,18 @@ pub(crate) struct TexturePass<'a> {
 }
 
 impl<'a> TexturePass<'a> {
+    /// Ordinary lookahead must not scan the same heap concurrently. Leave
+    /// slots and the revision untouched when another pass already owns it.
+    fn try_begin(queue: &'a Mutex<TextureQueue>) -> Option<Self> {
+        let mut textures = queue.lock().unwrap_or_else(|e| e.into_inner());
+        if textures.active_passes != 0 {
+            return None;
+        }
+        let revision = textures.next_revision();
+        textures.active_passes = 1;
+        Some(Self { queue, revision: Some(revision) })
+    }
+
     fn begin(queue: &'a Mutex<TextureQueue>) -> Self {
         let mut textures = queue.lock().unwrap_or_else(|e| e.into_inner());
         let revision = textures.next_revision();
@@ -2130,6 +2151,20 @@ impl HostHeap {
     /// A new pass invalidates earlier coverage before gathering the due slots.
     pub(crate) fn begin_texture_pass(&self) -> TexturePass<'_> {
         TexturePass::begin(&self.textures)
+    }
+
+    /// Coalesce speculative scans; required bakes use begin_texture_pass.
+    pub(crate) fn try_begin_texture_pass(&self) -> Option<TexturePass<'_>> {
+        let pass = TexturePass::try_begin(&self.textures);
+        if pass.is_none() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SKIPPED: AtomicU64 = AtomicU64::new(0);
+            let skipped = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+            if skipped.is_power_of_two() {
+                tracing::info!(skipped, "overlapping speculative texture sweeps coalesced");
+            }
+        }
+        pass
     }
 
     pub(crate) fn finish_bake(&self, revision: u64) {
@@ -5493,6 +5528,45 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 
 #[cfg(test)]
 mod tests {
+    /// Regression from VIctory-NVIDIA 71add4c9, with both insertion
+    /// directions: packed colour tables are neighbours, not aliases.
+    #[test]
+    fn packed_colour_tables_only_invalidate_actual_aliases() {
+        for reverse in [false, true] {
+            let mut spans = Spans::default();
+            let at = 0xc_042b_e000u64;
+            let offsets = if reverse { [0xa00, 0x100, 0] } else { [0, 0x100, 0xa00] };
+            for offset in offsets {
+                assert!(spans.note(offset as u32 + 1, at + offset, at + offset + 0x100, true).is_empty());
+            }
+            assert_eq!(spans.slots_at(at), vec![1]);
+            assert_eq!(spans.slots_at(at + 0x100), vec![0x101]);
+            assert_eq!(spans.note(9, at + 0x80, at + 0x180, true), vec![1, 0x101]);
+            assert_eq!(spans.slots_at(at + 0xa00), vec![0xa01]);
+            assert_eq!(spans.note(10, at + 0xa00, at + 0xe00, true), vec![0xa01]);
+        }
+        let mut spans = Spans::default();
+        assert!(spans.note(1, 0x10000, 0x3c000, true).is_empty());
+        assert_eq!(spans.note(2, 0x10800, 0x3c800, true), vec![1]);
+        assert!(spans.note(3, 0x13000, 0x3f000, true).is_empty());
+    }
+
+    #[test]
+    fn empty_texture_views_describe_no_aliasable_memory() {
+        for rule in [Rule::Start, Rule::Overlap, Rule::Never] {
+            let mut spans = Spans { rule, ..Default::default() };
+            for (index, end) in [(1, 0x1000), (2, 0x4000), (3, 0xc0_0000)] {
+                assert!(spans.note(index, 0, end, true).is_empty());
+            }
+            assert!(spans.slots_at(0).is_empty());
+            assert!(spans.note(4, 0x10000, 0x10100, true).is_empty());
+            assert!(spans.note(4, 0, 0x100, true).is_empty());
+            assert!(spans.slots_at(0x10000).is_empty());
+        }
+        assert!(!heads_meet(0x1000, 0x1100, 0x1100, 0x1200));
+        assert!(!heads_meet(u64::MAX - 256, u64::MAX, u64::MAX, u64::MAX));
+    }
+
     use super::*;
 
     #[test]
@@ -6111,6 +6185,38 @@ mod tests {
         assert!(queue.lock().unwrap().bake_covered());
         let _normal = TexturePass::begin(&queue);
         assert!(!queue.lock().unwrap().bake_covered());
+    }
+
+    #[test]
+    fn speculative_texture_pass_leaves_a_busy_queue_unchanged() {
+        let queue = Mutex::new(TextureQueue::default());
+        queue.lock().unwrap().written(3, 1, 1, false);
+        let first = TexturePass::try_begin(&queue).unwrap();
+        let revision = first.revision.unwrap();
+        let due = queue.lock().unwrap().due(1, 16);
+        assert!(TexturePass::try_begin(&queue).is_none());
+        assert_eq!(queue.lock().unwrap().revision, revision);
+        assert_eq!(queue.lock().unwrap().due(1, 16), due);
+        assert_eq!(queue.lock().unwrap().active_passes, 1);
+        drop(first);
+        assert!(TexturePass::try_begin(&queue).is_some());
+    }
+
+    #[test]
+    fn a_required_bake_can_enter_while_speculative_work_is_active() {
+        let queue = Mutex::new(TextureQueue::default());
+        let ordinary = TexturePass::try_begin(&queue).unwrap();
+        let bake = TexturePass::begin(&queue);
+        assert!(bake.revision.is_none());
+        assert_eq!(queue.lock().unwrap().active_passes, 2);
+        assert!(TexturePass::try_begin(&queue).is_none());
+        drop(ordinary);
+        drop(bake);
+        let exclusive = TexturePass::begin(&queue);
+        let revision = exclusive.revision.unwrap();
+        drop(exclusive);
+        queue.lock().unwrap().finish_bake(revision);
+        assert!(queue.lock().unwrap().bake_covered());
     }
 
     /// The queue of textures picked by index serves the slots looked at

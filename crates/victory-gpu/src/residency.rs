@@ -1,5 +1,7 @@
 ﻿//! Host-memory admission for speculative texture work and reusable upload storage.
-use std::sync::OnceLock;
+mod growth;
+
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
@@ -19,6 +21,10 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
+static GROWTH: Mutex<growth::Budget> = Mutex::new(growth::Budget::new());
+// Granted bytes since start, then physical/commit/counter refusal attempts.
+// These are activity counters, not live memory or unique textures.
+static GROWTH_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 pub(crate) const UPLOAD_RETRY_MS: u64 = 500;
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
@@ -87,22 +93,58 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
 /// Whether the staging allocator may commit a brand-new OS upload buffer
 /// (reusing existing free ranges in already-committed pool blocks stays open
 /// whenever `admit_texture_pass` is true).
-pub(crate) fn allow_staging_growth(bake: bool) -> bool {
-    allow_growth(0, bake)
+pub(crate) fn allow_staging_growth(bytes: u64, bake: bool) -> bool {
+    // Older staging callers charged zero; keep that policy behind the
+    // comparison switch while the new path charges the actual allocation.
+    allow_growth(bytes, 0, bake)
 }
 
 /// Whether a second CPU-backed buffer can fit while leaving the existing
 /// growth reserve for streaming and submissions.
 pub(crate) fn allow_optional_buffer_growth(bytes: u64) -> bool {
-    allow_growth(bytes, false)
+    allow_growth(bytes, bytes, false)
 }
 
-fn allow_growth(bytes: u64, bake: bool) -> bool {
+fn growth_budget_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = std::env::var_os("VICTORY_OPTIONAL_GROWTH_BUDGET").is_none_or(|v| v != "0");
+        tracing::info!(enabled, physical_reserve_mib = 2048, "size-aware optional allocation budget");
+        enabled
+    })
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn growth_statistics() -> [u64; 4] {
+    std::array::from_fn(|i| GROWTH_STATS[i].load(Ordering::Relaxed))
+}
+
+fn allow_growth(bytes: u64, legacy_bytes: u64, bake: bool) -> bool {
     let now = crate::host::coarse_ms();
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    has_growth_reserve(sample_commit(now), bytes, bake)
+    if !growth_budget_on() {
+        return has_growth_reserve(sample_commit(now), legacy_bytes, bake);
+    }
+    let admitted = GROWTH.lock().unwrap_or_else(|e| e.into_inner()).admit(now, bytes, bake, || {
+        memory_status().map(|s| (s.ullAvailPhys, s.ullAvailPageFile))
+    });
+    match admitted {
+        Ok(()) => {
+            GROWTH_STATS[0].fetch_add(bytes, Ordering::Relaxed);
+            true
+        }
+        Err(reason) => {
+            let index = match reason {
+                growth::Refusal::Physical => 1,
+                growth::Refusal::Commit => 2,
+                growth::Refusal::Counters => 3,
+            };
+            GROWTH_STATS[index].fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
 }
 
 /// A PC with 32 GiB of RAM or less, or `VICTORY_RESIDENCY_LIMITED=1` (the
@@ -115,7 +157,7 @@ pub(crate) fn limited_host_ram() -> bool {
     })
 }
 
-fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+pub(crate) fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     if was {
         physical < 5 * GIB || commit < 6 * GIB
     } else {

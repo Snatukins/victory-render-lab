@@ -94,6 +94,7 @@ fn default_query(address: u64, len: u64) -> LooseQuery {
         unsized_ask: false,
         use_tails: false,
         use_holder: false,
+        cross_cell: false,
         grid: WINDOW,
     }
 }
@@ -190,21 +191,30 @@ fn readback_bytes(shadow: &Arc<Shadow>, from: u64, len: usize) -> Vec<u8> {
 
 #[test]
 fn unrelated_loose_lookups_and_parallel_allocations_proceed_while_a_window_is_pending() {
-    if host().is_none() || crate::port::on() || crate::inplace::level() >= 1 {
+    check_parallel_loose_allocations(false);
+}
+
+#[test]
+fn imported_memory_fallback_keeps_parallel_allocation_and_same_key_deduplication() {
+    check_parallel_loose_allocations(true);
+}
+
+fn check_parallel_loose_allocations(imports: bool) {
+    if host().is_none() {
         return;
     }
     let fixture = CellFixture::new(3);
     let (cell_a, cell_b, cell_c) = (fixture.cells[0], fixture.cells[1], fixture.cells[2]);
-    let existing = loose_with(default_query(cell_b, K64 as u64), shared_only).unwrap();
+    let existing = loose_with_policy(default_query(cell_b, K64 as u64), shared_only, imports, true).unwrap();
     let follower_made = AtomicUsize::new(0);
     let parallel_made = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let (ready, waiting) = channel();
         let (go, resume) = channel();
         let first = scope.spawn(move || {
-            loose_with(default_query(cell_a, K64 as u64), |len| {
+            loose_with_policy(default_query(cell_a, K64 as u64), |len| {
                 delayed_loose(&ready, &resume, len, shared_only)
-            })
+            }, imports, true)
             .unwrap()
         });
         waiting.recv().unwrap();
@@ -227,9 +237,9 @@ fn unrelated_loose_lookups_and_parallel_allocations_proceed_while_a_window_is_pe
             unrelated.as_ref().is_some_and(|s| Arc::ptr_eq(&existing, s)),
             "unrelated loose window must remain readable during pending allocation"
         );
-        let hit = loose_with(default_query(cell_b, K64 as u64), |_| {
+        let hit = loose_with_policy(default_query(cell_b, K64 as u64), |_| {
             panic!("already-published window must not allocate")
-        })
+        }, imports, true)
         .unwrap();
         assert!(Arc::ptr_eq(&existing, &hit));
         assert!(spans().iter().any(|&(s, l, w)| w && s == cell_b && l == WINDOW));
@@ -238,10 +248,10 @@ fn unrelated_loose_lookups_and_parallel_allocations_proceed_while_a_window_is_pe
         // BEFORE `first` is released.
         let parallel_count = &parallel_made;
         let parallel = scope.spawn(move || {
-            loose_with(default_query(cell_c, K64 as u64), |len| {
+            loose_with_policy(default_query(cell_c, K64 as u64), |len| {
                 parallel_count.fetch_add(1, Ordering::Relaxed);
                 shared_only(len)
-            })
+            }, imports, true)
             .unwrap()
         });
         let c_shadow = parallel.join().unwrap();
@@ -252,10 +262,10 @@ fn unrelated_loose_lookups_and_parallel_allocations_proceed_while_a_window_is_pe
         // reuses the winner without allocating a duplicate.
         let follower_count = &follower_made;
         let follower = scope.spawn(move || {
-            loose_with(default_query(cell_a, K64 as u64), |len| {
+            loose_with_policy(default_query(cell_a, K64 as u64), |len| {
                 follower_count.fetch_add(1, Ordering::Relaxed);
                 shared_only(len)
-            })
+            }, imports, true)
             .unwrap()
         });
         std::thread::sleep(Duration::from_millis(15));
@@ -291,6 +301,7 @@ fn loose_reselects_concurrent_wider_tail_or_holder_and_gpu_readback_sees_live_by
             unsized_ask: use_tails,
             use_tails,
             use_holder: !use_tails,
+            cross_cell: false,
             grid: if use_tails { WINDOW } else { STEP },
         };
         let card_bytes_before = WINDOW_CARD_BYTES.load(Ordering::Relaxed);
@@ -322,6 +333,7 @@ fn loose_reselects_concurrent_wider_tail_or_holder_and_gpu_readback_sees_live_by
                         unsized_ask: true,
                         use_tails: true,
                         use_holder: false,
+                        cross_cell: false,
                         grid: WINDOW,
                     },
                     shared_only,
@@ -516,4 +528,80 @@ fn exact_eviction_keeps_held_entries_and_uses_publish_time_tick() {
         used.load(Ordering::Relaxed) >= before_publish,
         "the slow allocation must use a publish-time tick"
     );
+}
+
+
+#[test]
+fn imported_memory_fallback_allocates_outside_the_window_table_lock() {
+    if host().is_none() { return; }
+    let fixture = CellFixture::new(2);
+    for (cell, outside) in fixture.cells.iter().zip([false, true]) {
+        let observed = std::cell::Cell::new(false);
+        let shadow = loose_with_policy(default_query(*cell, K64 as u64), |len| {
+            observed.set(LOOSE.try_read().is_ok());
+            shared_only(len)
+        }, true, outside).expect("fallback window");
+        assert_eq!(observed.get(), outside, "independent allocation must follow selected lock policy");
+        assert!(shadow.place.is_none());
+        drop(shadow);
+    }
+}
+
+
+/// No game content or shaders: verify the reused allocation's actual GPU bytes.
+#[test]
+#[ignore = "requires a D3D12 device for native copy/readback"]
+fn cross_cell_reuse_preserves_identity_offsets_and_gpu_bytes() {
+    host().expect("D3D12 device required for this explicitly selected test");
+    let fixture = CellFixture::new(2);
+    let cell = fixture.cells[0];
+    let address = fixture.cells[1];
+    fixture.fill_at(address, K64, 0x35);
+    let wide = loose_with_policy(
+        LooseQuery { grid: K64 as u64, ..default_query(cell, WINDOW + K64 as u64) },
+        shared_only, false, false,
+    ).unwrap();
+    let q = LooseQuery {
+        use_holder: true, cross_cell: true, grid: K64 as u64,
+        ..default_query(address, K64 as u64)
+    };
+    let reused = loose_with_policy(q, |_| panic!("complete holder must not allocate"), false, false).unwrap();
+    assert!(Arc::ptr_eq(&wide, &reused));
+    assert_eq!(reused.start, cell);
+    assert_eq!(address - reused.start, WINDOW);
+    assert!(readback_bytes(&reused, address, K64).iter().all(|&b| b == 0x35));
+    // A later guest write must be visible through the very same shared shadow.
+    fixture.fill_at(address, K64, 0x7c);
+    assert!(readback_bytes(&wide, address, K64).iter().all(|&b| b == 0x7c));
+}
+
+#[test]
+#[ignore = "requires a D3D12 device for backing identity checks"]
+fn cross_cell_reuse_keeps_control_strict_unsized_and_partial_requests_separate() {
+    host().expect("D3D12 device required for this explicitly selected test");
+    for (any, no_length, enabled, complete, should_share) in [
+        (true, false, true, true, true),
+        (true, false, false, true, false),
+        (false, false, true, true, false),
+        (true, true, true, true, false),
+        (true, false, true, false, false),
+    ] {
+        let fixture = CellFixture::new(2);
+        let cell = fixture.cells[0];
+        let address = fixture.cells[1];
+        let wide_bytes = WINDOW + if complete { K64 as u64 } else { K64 as u64 / 2 };
+        let wide = build_loose_shadow(cell, wide_bytes, shared_only(wide_bytes).unwrap());
+        LOOSE.write().unwrap().insert((cell, wide_bytes), wide.clone());
+        let q = LooseQuery {
+            use_holder: any && !no_length, unsized_ask: no_length, cross_cell: enabled,
+            grid: K64 as u64, ..default_query(address, K64 as u64)
+        };
+        let made = AtomicUsize::new(0);
+        let chosen = loose_with_policy(q, |len| {
+            made.fetch_add(1, Ordering::Relaxed);
+            shared_only(len)
+        }, false, false).unwrap();
+        assert_eq!(Arc::ptr_eq(&chosen, &wide), should_share);
+        assert_eq!(made.load(Ordering::Relaxed), usize::from(!should_share));
+    }
 }

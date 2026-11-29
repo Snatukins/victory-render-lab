@@ -24,6 +24,8 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+mod backing;
+
 /// Per-page last copied write-watch sequence, paired with a 64-page-per-word
 /// bitmask of uncopied pages so partially-initialized buffers and windows
 /// still hit the O(1)/O(|written|) fast path on initialized subranges and skip
@@ -1769,15 +1771,28 @@ impl SnapshotPool {
 
     /// Pressure sweeps keep the smallest buffers. An idle sweep takes the whole pool.
     fn keep_smallest(&mut self, most: usize) -> Vec<Vec<u8>> {
-        if most == 0 {
+        self.keep_smallest_count(usize::MAX, most)
+    }
+
+    fn returned(&mut self, v: Vec<u8>, count: usize, pressured: bool) -> Vec<Vec<u8>> {
+        self.put(v);
+        if pressured {
+            self.keep_smallest_count(count, POOL_PRESSURED_KEPT)
+        } else {
+            self.keep_largest(count, 512 << 20)
+        }
+    }
+
+    fn keep_smallest_count(&mut self, count: usize, most: usize) -> Vec<Vec<u8>> {
+        if most == 0 || count == 0 {
             self.bytes = 0;
             return std::mem::take(&mut self.buffers);
         }
-        if self.bytes <= most {
+        if self.bytes <= most && self.buffers.len() <= count {
             return Vec::new();
         }
         let (mut keep, mut bytes) = (0, 0);
-        for v in self.buffers.iter().rev() {
+        for v in self.buffers.iter().rev().take(count) {
             let next = bytes + v.capacity();
             if next > most {
                 break;
@@ -1829,13 +1844,13 @@ fn snapshots_kept() -> usize {
 /// the largest, and of those the largest one and the next ones up to `KEPT`
 /// bytes in all.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
     let count = snapshots_kept();
+    // Returns must not refill the 512 MiB pool between pressure sweeps.
+    let pressured = crate::residency::pressured();
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     POOL_USED.store(crate::host::moment(), Ordering::Relaxed);
-    pool.put(v);
     // (Given back to the kernel without the lock: milliseconds.)
-    let gone = pool.keep_largest(count, KEPT);
+    let gone = pool.returned(v, count, pressured);
     drop(pool);
     drop(gone);
 }
@@ -1927,6 +1942,21 @@ mod pool_tests {
         assert_eq!(sizes(&pool.keep_largest(0, 7 << 20)), [8 << 20]);
         assert!(pool.buffers.is_empty());
         assert_eq!(pool.bytes, 0);
+    }
+
+    #[test]
+    fn returns_obey_pressure_budget_immediately_and_keep_small_frequent_buffers() {
+        let mut pool = pool_with_sizes(&[8, 2, 1]);
+        let gone = pool.returned(Vec::with_capacity(64 << 20), 1024, true);
+        assert_eq!(pool.bytes, 11 << 20);
+        assert_eq!(sizes(&gone), [64 << 20]);
+        let gone = pool.returned(Vec::with_capacity(1 << 20), 2, true);
+        assert_eq!(sizes(&pool.buffers), [1 << 20, 1 << 20]);
+        assert_eq!(sizes(&gone), [8 << 20, 2 << 20]);
+        drop(pool.returned(Vec::with_capacity(8 << 20), 0, true));
+        assert_eq!(pool.bytes, 0, "disabled pool must stay disabled under pressure");
+        drop(pool.returned(Vec::with_capacity(8 << 20), 1024, false));
+        assert_eq!(pool.bytes, 8 << 20, "normal reuse policy resumes after pressure clears");
     }
 
     #[test]
@@ -2354,19 +2384,33 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    static GRAIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let configured = *GRAIN.get_or_init(|| {
+        std::env::var("VICTORY_PREP_GRAIN").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| (1..=16).contains(&n)).unwrap_or(1)
+    });
+    wide_each_grain(n, configured, work);
+}
+
+fn prep_grain(configured: usize, n: usize, threads: usize) -> usize {
+    // Keep fine-grained balancing for small or expensive texture batches.
+    if n < 512 { 1 } else { configured.clamp(1, 16).min((n / threads.max(1) / 32).max(1)) }
+}
+
+fn wide_each_grain(n: usize, grain: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    if n == 0 { return; }
+    if n == 1 { work(0); return; }
+    let threads = (wide_threads() + 1).min(n);
+    let grain = prep_grain(grain, n, threads);
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
-    let threads = (wide_threads() + 1).min(n);
     let jobs = (0..threads)
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
             Box::new(move || {
                 loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
-                        break;
-                    }
-                    work(i);
+                    let i = next.fetch_add(grain, Ordering::Relaxed);
+                    if i >= n { break; }
+                    for at in i..i.saturating_add(grain).min(n) { work(at); }
                 }
             }) as Job
         })
@@ -4093,16 +4137,13 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
-        // In place the shaders write title memory itself: no snapshot, no
-        // compare, nothing to copy back, and no wait on its account.
-        // shortcut: another host copy of the same bytes (a title buffer
-        // inside this one with a copy of its own, a texture in it) is not
-        // told: the card's writes are not seen by write watching.
-        if self.place.is_some() {
-            list.forget_placed_constants(address as usize, len.min(self.left(address)) as usize);
-            return;
+        // In place the GPU writes title memory itself: no snapshot, compare
+        // or copyback. Still declare the range so later CPU copies and staging
+        // fills wait for its submission; address sharing does not imply completion.
+        // This does not yet invalidate every overlapping mirror/texture alias.
+        if self.place.is_none() {
+            self.written.store(true, Ordering::Relaxed);
         }
-        self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
     }
@@ -4163,6 +4204,8 @@ impl Shadow {
         self.has_pending.store(true, Ordering::Release);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        crate::host::gpu_profile::snapshot_requested(self.start, self.len, taken);
         let total = self.len as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = before.get_or_insert_with(|| pooled(total));
@@ -5554,6 +5597,11 @@ impl Shadow {
 /// For tests: copies with no host buffer behind them.
 #[cfg(test)]
 impl Shadow {
+    pub(crate) fn imported_for_test(placed: crate::inplace::Placed, start: u64, len: u64) -> Arc<Shadow> {
+        crate::inplace::counted(false, len);
+        Arc::new(Self::placed(placed, start, len, false))
+    }
+
     /// A copy at `data` of title memory `[start, start + len)`, with a card
     /// side if `card`. It is never let go: there is no buffer to release.
     pub(crate) fn unbacked(start: u64, data: *mut u8, len: u64, card: bool) -> Arc<Shadow> {
@@ -6170,15 +6218,34 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-            return entry.shadow.clone();
-        }
+        // A size eligible for a GPU copy is not proof that the allocation
+        // succeeds. If its budget is full, keep eligible title memory in
+        // place instead of manufacturing a second CPU-backed copy.
+        static FALLBACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let fallback = *FALLBACK.get_or_init(|| {
+            std::env::var_os("VICTORY_CARD_FALLBACK_INPLACE").is_some_and(|v| v == "1")
+        }) && !card_all(); // CARD_ALL explicitly requests two sides.
+        let card = match backing::choose(
+            big,
+            fallback,
+            || card_for(size),
+            || crate::inplace::place_for(key.0, len, false)
+                .or_else(|| crate::port::place_mapped_buffer(key.0, len)),
+        ) {
+            backing::Choice::Placed(placed) => {
+                entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+                return entry.shadow.clone();
+            }
+            backing::Choice::Copy(card) => card,
+        };
+        // card_for has charged the GPU allocation already. Return that
+        // reservation if the CPU staging allocation below fails.
+        let card = backing::Reservation::new(card, size, &CARD_BYTES[0]);
         let (buffer, data) = host()?.title_shared_buffer(size)?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
+        let (buffer, card) = match card.into_resource() {
             Some(on_card) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
@@ -6313,6 +6380,24 @@ fn holder(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u64) -> 
     windows
         .filter(|&(start, bytes)| start <= address && start + bytes >= end)
         .max_by_key(|&(start, bytes)| (bytes, std::cmp::Reverse(start)))
+}
+
+/// Extra lookups never scan the entire window table on a recording thread.
+const CROSS_CELL_LOOKBACK: usize = 32;
+static CROSS_CELL_HITS: AtomicU64 = AtomicU64::new(0);
+
+fn cross_cell_holder(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u64) -> Option<(u64, u64)> {
+    holder(windows.take(CROSS_CELL_LOOKBACK), address, end)
+}
+
+fn cross_cell_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_CROSS_CELL_REUSE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn cross_cell_hits() -> u64 {
+    CROSS_CELL_HITS.load(Ordering::Relaxed)
 }
 
 /// Whether windows may be smaller than their 4 MiB cell (a finer grid, or
@@ -6531,6 +6616,7 @@ struct LooseQuery {
     unsized_ask: bool,
     use_tails: bool,
     use_holder: bool,
+    cross_cell: bool,
     grid: u64,
 }
 
@@ -6539,11 +6625,21 @@ fn loose_key_with(map: &LooseTable, cell: u64, named: (u64, u64), q: LooseQuery)
         let there = map.range((cell, 0)..=(q.address, u64::MAX)).map(|(key, _)| *key);
         longest_tail(there, q.address, q.end).unwrap_or_else(|| tail_of(q.address, q.end))
     } else if q.use_holder {
-        // The windows that begin in the ask's cell at or below the ask (one
-        // that begins in a cell below and reaches this far is passed over:
-        // the ask then makes its own).
         let there = map.range((cell, 0)..=(q.address, u64::MAX)).map(|(key, _)| *key);
-        holder(there, q.address, q.end).unwrap_or(named)
+        holder(there, q.address, q.end)
+            .or_else(|| {
+                // Only asks already permitted to use any covering window.
+                // Preserve existing same-cell selection first, then examine
+                // a bounded number of earlier keys for a complete holder.
+                // No existing descriptor or buffer is moved or invalidated.
+                if q.cross_cell {
+                    let before = map.range(..(cell, 0)).rev().map(|(key, _)| *key);
+                    cross_cell_holder(before, q.address, q.end)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(named)
     } else {
         named
     }
@@ -6557,6 +6653,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             unsized_ask,
             use_tails: unsized_ask && tails(),
             use_holder: any && fine() && !unsized_ask,
+            cross_cell: cross_cell_reuse(),
             grid: if unsized_ask { WINDOW } else { window() },
         },
         make_loose_backing,
@@ -6567,10 +6664,26 @@ fn loose_with(
     q: LooseQuery,
     make: impl Fn(u64) -> Option<LooseBacking>,
 ) -> Option<Arc<Shadow>> {
+    static OUTSIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let outside = *OUTSIDE.get_or_init(|| {
+        std::env::var_os("VICTORY_LOOSE_ALLOC_OUTSIDE_LOCK").is_some_and(|v| v == "1")
+    });
+    loose_with_policy(q, make, crate::port::on() || crate::inplace::level() >= 1, outside)
+}
+
+fn loose_with_policy(
+    q: LooseQuery,
+    make: impl Fn(u64) -> Option<LooseBacking>,
+    imports: bool,
+    outside: bool,
+) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(q.address, q.end, WINDOW);
     let named = window_of(q.address, q.end, q.grid);
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
+        if q.cross_cell && q.use_holder && !q.unsized_ask && shadow.start < cell {
+            CROSS_CELL_HITS.fetch_add(1, Ordering::Relaxed);
+        }
         // (Read first: the lines are shared by all recording threads.)
         let now = crate::host::moment();
         if shadow.used.load(Ordering::Relaxed) != now {
@@ -6600,7 +6713,7 @@ fn loose_with(
         };
         // Keep the original transaction for optional imported/placed memory.
         // The outside-lock path below only manufactures independent backing.
-        if crate::port::on() || crate::inplace::level() >= 1 {
+        if imports {
             let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
             let (start, len) = loose_key_with(&map, cell, named, q);
             if let Some(shadow) = map.get(&(start, len)) {
@@ -6615,13 +6728,21 @@ fn loose_with(
                 map.insert((start, len), shadow.clone());
                 return Some(shadow);
             }
-            let shadow = build_loose_shadow(start, len, make(len)?);
-            if shadow.card.is_some() {
-                CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+            if !outside {
+                // Explicit control mode for a matched comparison.
+                let shadow = build_loose_shadow(start, len, make(len)?);
+                if shadow.card.is_some() {
+                    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+                }
+                note(&shadow);
+                map.insert((start, len), shadow.clone());
+                return Some(shadow);
             }
-            note(&shadow);
-            map.insert((start, len), shadow.clone());
-            return Some(shadow);
+            // No imported memory was available. Independent fallback
+            // buffers use the same per-key creation ticket below, without
+            // holding LOOSE's global write lock across driver allocation,
+            // residency waits or CPU mapping. Recheck after creation before
+            // publishing, just as when imported memory was not enabled.
         }
         // Serialize concurrent creators of the same key without holding the
         // global LOOSE table lock across D3D12 creation, residency confirmation
@@ -6824,7 +6945,7 @@ mod loose_allocation_tests;
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
+        WINDOW, CROSS_CELL_LOOKBACK, cover, cross_cell_holder, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
         tail_of, window_of, window_victims,
     };
 
@@ -6960,6 +7081,21 @@ mod window_tests {
         // Of two as long, the one that begins lower.
         let two = [(cell + 0x8_0000, 0x8_0000), (cell + 0x4_0000, 0x8_0000)];
         assert_eq!(holder(two.into_iter(), ask, end), Some((cell + 0x4_0000, 0x8_0000)));
+    }
+
+    #[test]
+    fn cross_cell_holder_is_bounded_and_requires_full_coverage() {
+        let inspected = std::cell::Cell::new(0usize);
+        let infinite = std::iter::from_fn(|| {
+            inspected.set(inspected.get() + 1);
+            Some((0, 1))
+        });
+        assert_eq!(cross_cell_holder(infinite, 100, 200), None);
+        assert_eq!(inspected.get(), CROSS_CELL_LOOKBACK);
+        let ask = WINDOW + 64;
+        assert_eq!(cross_cell_holder([(0, WINDOW + 128)].into_iter(), ask, ask + 64), Some((0, WINDOW + 128)));
+        assert_eq!(cross_cell_holder([(0, WINDOW + 127)].into_iter(), ask, ask + 64), None);
+        assert_eq!(cross_cell_holder([(ask + 1, WINDOW)].into_iter(), ask, ask + 64), None);
     }
 
     /// What windows lie over counts each byte once.
@@ -7669,6 +7805,31 @@ mod copied_and_take_tests {
             assert_eq!(held_avx2, title);
 
             eprintln!("64 MiB Shadow::take diff: scalar {scalar_ms:.2} ms | AVX2 word_runs_put {avx2_ms:.2} ms");
+        }
+    }
+}
+
+#[cfg(test)]
+mod prep_grain_tests {
+    use super::*;
+    #[test]
+    fn large_batches_are_bounded_and_small_batches_keep_fine_balancing() {
+        assert_eq!(prep_grain(4, 14000, 4), 4);
+        assert_eq!(prep_grain(4, 511, 4), 1);
+        assert_eq!(prep_grain(99, 14000, 4), 16);
+        assert_eq!(prep_grain(0, 14000, 4), 1);
+        assert_eq!(prep_grain(16, 512, 16), 1);
+    }
+    #[test]
+    fn chunked_preparation_visits_every_item_exactly_once() {
+        use std::sync::atomic::AtomicUsize;
+        for n in [0, 1, 2, 15, 16, 17, 511, 512, 14007] {
+            for grain in [1, 4, 16] {
+                let seen = Arc::new((0..n).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+                let out = seen.clone();
+                wide_each_grain(n, grain, move |i| { out[i].fetch_add(1, Ordering::Relaxed); });
+                assert!(seen.iter().all(|n| n.load(Ordering::Relaxed) == 1));
+            }
         }
     }
 }

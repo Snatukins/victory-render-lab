@@ -142,3 +142,19 @@ left out; `git shortlog -sn --no-merges` gives it for any revision):
 - shh (1)
 - slatefield (1)
 - warmooff-ops (1)
+
+## Ideas studied, built our own way (November 2026)
+
+The mid-tier work on the RTX 4060 branch read these projects (all GPL-3.0). No code was copied;
+each idea was re-designed against measurements on a 8 GB / 16 GB PC, and where it ended up unused
+that is said in the matching `docs/` entry.
+
+- DexNom/VIctory: marking the 64 KiB title pages that shaders write through views, to compare and
+  copy back only those (measured here as a costly translator change, deferred in
+  `docs/midtier-track1-2026-11-29.md`).
+- fxceless/victory-fork: the texture-block line (admit a new block only under the card budget), the
+  "settle room" for flights in the air, and the stall counters.
+- trustno1-coder/VIctory-NVIDIA: the base of the NVIDIA launch profiles and the advice to warm
+  pipelines before the first run.
+- Marvisak/VIctory and JoshuuDev/victory-amd: upstream and older reference behaviour for the
+  Xbox-to-PC layer.

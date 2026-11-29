@@ -394,7 +394,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         // headroom; table-bound textures and decoration bakes are sampled
         // immediately and would otherwise read uninitialized/reused VRAM.
         let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
-        if speculative && !crate::residency::allow_staging_growth(false) {
+        if speculative && !crate::residency::allow_staging_growth(BLOCK, false) {
             return None;
         }
         let (buffer, data) = host.upload_buffer(BLOCK)?;
@@ -771,6 +771,16 @@ mod tests {
         }
         assert_eq!(calls.get(), 1);
         assert!(pool.take(24080, 512, 1012, || Some(1)).is_some());
+    }
+
+    #[test]
+    fn growth_refusal_and_backoff_leave_committed_free_ranges_usable() {
+        let mut pool: Pool<u32> = Pool::new(2);
+        let _first = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
+        let _reused = pool.take(BLOCK / 4, 1, 0, || panic!("free committed range must be reused")).unwrap();
+        assert!(pool.take(BLOCK / 2, 1, 0, || None).is_none());
+        let _last = pool.take(BLOCK / 4, 1, 1, || panic!("backoff must not block reuse")).unwrap();
+        assert_eq!(pool.blocks(), 1);
     }
 
     #[test]

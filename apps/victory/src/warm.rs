@@ -1,7 +1,7 @@
 //! `victory warm`: host pipelines made ahead of a run (`known_pipelines`), in
 //! processes of their own: a compiler that crashes or hangs costs one pipeline.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -14,12 +14,36 @@ use victory_hle::known_pipelines as known;
 
 /// Pipelines a process makes before another takes its place: the compiler's
 /// and the translations' memory goes with it.
-const AT_ONCE: usize = 40;
+const AT_ONCE: usize = 8;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(180);
 
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
+
+/// Resource deferral is not a bad shader, a completed pipeline or a worker crash.
+#[derive(Debug)]
+struct WarmDeferred(&'static str);
+
+impl std::fmt::Display for WarmDeferred {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "cache preparation deferred: {}", self.0)
+    }
+}
+impl std::error::Error for WarmDeferred {}
+
+fn warm_admission(sample: Option<(u64, u64, u64)>, free_mb: u64, commit_mb: u64) -> Result<()> {
+    let Some((free, commit, _)) = sample else {
+        return Err(WarmDeferred("memory counters unavailable").into());
+    };
+    if free >> 20 < free_mb {
+        return Err(WarmDeferred("physical RAM reserve").into());
+    }
+    if commit >> 20 < commit_mb {
+        return Err(WarmDeferred("commit reserve").into());
+    }
+    Ok(())
+}
 
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
@@ -58,6 +82,81 @@ fn record_completion(out: &mut impl Write, fingerprint: &str, key: &str, there: 
         writeln!(out, "v2 {fingerprint} {key}").context("writing warm-done.txt")?;
     }
     Ok(())
+}
+
+/// Runs before the title starts its loading and rendering threads.
+pub(crate) fn prime_for_run(dir: &Path) -> Result<()> {
+    if !std::env::var_os("VICTORY_PRIME_PIPELINES").is_some_and(|value| value == "1") {
+        return Ok(());
+    }
+    let listed = std::fs::read_to_string(dir.join("warm-done.txt")).unwrap_or_default();
+    let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
+    if listed.is_empty() || early.is_empty() {
+        return Ok(());
+    }
+    let began = Instant::now();
+    let fingerprint = known::fingerprint();
+    let done = completed_keys(&listed, &fingerprint);
+    let bad_list = std::fs::read_to_string(dir.join("warm-bad.txt")).unwrap_or_default();
+    let bad = bad_keys(&bad_list, &fingerprint);
+    let early: HashSet<&str> = early.lines().collect();
+    let entries = known::warm_entries(dir);
+    let limit = prime_setting("VICTORY_PRIME_LIMIT", 256, 0, 2048) as usize;
+    let slow = std::fs::read_to_string(dir.join("slow-pipelines.txt")).unwrap_or_default();
+    let recipes = prime_recipes(&entries, &done, &early, &bad, &slow, limit);
+    if recipes.is_empty() {
+        return Ok(());
+    }
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let jobs = prime_setting("VICTORY_PRIME_WORKERS", (cores / 4).clamp(1, 3) as u64, 1, 4) as usize;
+    let defaults = known::PrimeLimits::default();
+    let limits = known::PrimeLimits {
+        max_growth_mb: prime_setting("VICTORY_PRIME_MEMORY_MB", defaults.max_growth_mb, 1, 4096),
+        min_free_mb: prime_setting("VICTORY_PRIME_FREE_MB", defaults.min_free_mb, 1024, 16384),
+        min_commit_mb: prime_setting("VICTORY_PRIME_COMMIT_MB", defaults.min_commit_mb, 1024, 16384),
+        max_seconds: prime_setting("VICTORY_PRIME_SECONDS", defaults.max_seconds, 1, 600),
+    };
+    tracing::info!(pipelines = recipes.len(), jobs, max_growth_mb = limits.max_growth_mb,
+        min_free_mb = limits.min_free_mb, min_commit_mb = limits.min_commit_mb,
+        max_seconds = limits.max_seconds, "preparing bounded host pipelines before starting the title");
+    let report = known::prime(dir, &recipes, jobs, limits)?;
+    tracing::info!(?report, selected = recipes.len(), seconds = began.elapsed().as_secs_f64(),
+        "host pipeline priming finished; deferred pipelines keep their normal runtime path");
+    Ok(())
+}
+
+fn prime_setting(name: &str, default: u64, min: u64, max: u64) -> u64 {
+    std::env::var(name).ok().and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(default).clamp(min, max)
+}
+
+/// Only driver-confirmed, previously requested pipelines, longest known stalls first.
+fn prime_recipes<'a>(
+    entries: &'a [known::WarmEntry],
+    done: &HashSet<&str>,
+    early: &HashSet<&str>,
+    bad: &HashSet<&str>,
+    slow: &str,
+    limit: usize,
+) -> Vec<known::WarmRecipe<'a>> {
+    let mut costs = HashMap::<&str, u64>::new();
+    for line in slow.lines() {
+        let mut words = line.split_whitespace();
+        if let (Some(key), Some(ms)) = (words.next(), words.next())
+            && let Ok(ms) = ms.parse::<u64>()
+        {
+            costs.entry(key).and_modify(|cost| *cost = (*cost).max(ms)).or_insert(ms);
+        }
+    }
+    let mut indices: Vec<_> = entries.iter().enumerate().filter_map(|(index, entry)| {
+        let key = entry.key.as_str();
+        (!entry.skipped && done.contains(key) && early.contains(key) && !bad.contains(key)).then_some(index)
+    }).collect();
+    indices.sort_by_key(|&index| (std::cmp::Reverse(costs.get(entries[index].key.as_str()).copied().unwrap_or(0)), index));
+    indices.into_iter().take(limit).map(|index| {
+        let entry = &entries[index];
+        known::WarmRecipe { index, offset: entry.offset, key: entry.key.as_str() }
+    }).collect()
 }
 
 pub fn run(
@@ -104,7 +203,12 @@ pub fn run(
     all.sort_by_key(|&n| (!early.contains(entries[n].key.as_str()), &entries[n].key));
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let default_jobs = if known::warm_memory().is_none_or(|(_, _, total)| total <= 20 << 30) {
+        1
+    } else {
+        (cores / 4).clamp(1, 4)
+    };
+    let jobs = jobs.unwrap_or(default_jobs).max(1);
     let batch_size = batch_size.map_or(AT_ONCE, usize::from);
     let skipped = entries.iter().filter(|entry| entry.skipped).count();
     println!(
@@ -159,6 +263,10 @@ pub fn run(
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
+    let deferred = all.len().saturating_sub(times.len() + crashed);
+    if deferred > 0 {
+        println!("{deferred} selected pipelines remain pending; run warm again to resume. No deferred recipe was marked complete or bad.");
+    }
     Ok(())
 }
 
@@ -174,13 +282,14 @@ fn run_batches(
     let next = AtomicUsize::new(0);
     // Stop launching workers after a setup failure. In-flight workers can still report.
     let failure = OnceLock::new();
+    let deferred = AtomicBool::new(false);
     std::thread::scope(|s| {
         for _ in 0..jobs.min(chunks.len()) {
             s.spawn(|| {
                 while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut rest = chunk;
                     while !rest.is_empty() {
-                        if failure.get().is_some() {
+                        if failure.get().is_some() || deferred.load(Ordering::Acquire) {
                             return;
                         }
                         let outcome = start(rest)
@@ -197,6 +306,12 @@ fn run_batches(
                                 rest = after;
                             }
                             Ok(None) => break,
+                            Err(error) if error.is::<WarmDeferred>() => {
+                                if !deferred.swap(true, Ordering::AcqRel) {
+                                    eprintln!("{error:#}; active batches finish normally and remaining work is saved for another pass");
+                                }
+                                return;
+                            }
                             Err(error) => {
                                 let _ = failure.set(error);
                                 return;
@@ -218,6 +333,11 @@ fn start_worker(these: &[usize], entries: &[known::WarmEntry], normal_priority: 
     use std::os::windows::process::CommandExt;
     const IDLE_PRIORITY_CLASS: u32 = 0x40;
     const NORMAL_PRIORITY_CLASS: u32 = 0x20;
+    warm_admission(
+        known::warm_memory(),
+        prime_setting("VICTORY_WARM_FREE_MB", 3072, 1024, 16384),
+        prime_setting("VICTORY_WARM_COMMIT_MB", 4096, 1024, 16384),
+    )?;
     let exe = std::env::current_exe().context("could not locate the warm worker executable")?;
     let list: Vec<String> = these.iter().map(|&index| {
         let recipe = &entries[index];
@@ -392,6 +512,41 @@ fn make(dir: &Path, these: &str) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::windows::process::CommandExt;
+
+    #[test]
+    fn offline_admission_requires_both_reserves_and_known_counters() {
+        let gib = 1 << 30;
+        assert!(warm_admission(Some((4*gib, 5*gib, 16*gib)), 3072, 4096).is_ok());
+        for sample in [None, Some((2*gib, 9*gib, 16*gib)), Some((9*gib, 3*gib, 16*gib))] {
+            assert!(warm_admission(sample, 3072, 4096).unwrap_err().is::<WarmDeferred>());
+        }
+        assert!(warm_admission(Some((3*gib, 4*gib, 16*gib)), 3072, 4096).is_ok());
+    }
+
+    #[test]
+    fn memory_deferral_leaves_recipes_pending_without_quarantine() {
+        let starts = AtomicUsize::new(0);
+        run_batches(&[7, 8, 9], 1, 1,
+            |_| { starts.fetch_add(1, Ordering::Relaxed); Err(WarmDeferred("test reserve").into()) },
+            |_, _, _| panic!("deferred work marked complete"),
+            |_, _| panic!("deferred work quarantined"),
+        ).unwrap();
+        assert_eq!(starts.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn prime_selection_prefers_known_slow_early_pipelines() {
+        let entries: Vec<_> = (0..4).map(|index| known::WarmEntry {
+            key: format!("{index:032x}"), skipped: index == 3, offset: index as u64 * 64,
+        }).collect();
+        let done: HashSet<_> = entries.iter().map(|entry| entry.key.as_str()).collect();
+        let early = done.clone();
+        let bad = HashSet::new();
+        let slow = format!("{} 200\n{} 1500\n{} 800\n", entries[0].key, entries[1].key, entries[2].key);
+        let selected = prime_recipes(&entries, &done, &early, &bad, &slow, 2);
+        assert_eq!(selected.iter().map(|recipe| recipe.index).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(prime_recipes(&entries, &done, &early, &bad, &slow, 0).len(), 0);
+    }
 
     #[test]
     fn warm_completion_keeps_refusals_and_ambiguous_legacy_records_pending() {
@@ -620,4 +775,13 @@ mod tests {
         ).unwrap_err();
         assert_eq!(error.to_string(), "journal unavailable");
     }
+}
+
+/// Access proofs are a separate preparation pass: no PSO warm journal is reset.
+pub(crate) fn buffer_proofs(limit:usize, seconds:u64)->Result<()> {
+    let dir=folder()?;
+    println!("Preparing buffer-write proofs from recorded containers; no GPU pipelines or game launch.");
+    let r=known::prepare_buffer_proofs(&dir,limit,Duration::from_secs(seconds))?;
+    println!("{} containers scanned in {:.2}s: {} cached proofs reused; {} eligible, {} proven, {} read-only UAV bindings, {} conservative fallbacks",r.scanned,r.seconds,r.cached,r.eligible,r.proved,r.read_only_bindings,r.fallback);
+    Ok(())
 }

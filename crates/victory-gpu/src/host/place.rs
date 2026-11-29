@@ -463,14 +463,6 @@ impl HostList {
         true
     }
 
-    /// Invalidates a candidate when another GPU write overlaps it, including
-    /// writes through a view which needs no CPU copy-back.
-    pub(crate) fn forget_placed_constants(&self, from: usize, len: usize) {
-        if placed_constants_on() {
-            self.deferred().forget_placed_constants(from, len);
-        }
-    }
-
     /// Copies a constant buffer after the recorded writes it depends on.
     /// Each recording retains earlier snapshots for the draws that use them.
     pub(crate) fn snapshot_placed_constants(&self, address: u64, size: u32) -> Option<(ID3D12Resource, u64)> {

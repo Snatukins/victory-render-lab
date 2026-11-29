@@ -58,6 +58,9 @@ use windows_sys::Win32::System::Memory as mem;
 
 use crate::inplace::{Placed, cover, stretch};
 
+mod views;
+pub(crate) use views::place_buffer as place_mapped_buffer;
+
 const K64: u64 = 64 << 10;
 
 /// The ported memory lies below this: the title's graphics memory for
@@ -144,13 +147,35 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
 /// len)`, opened if none does, and a buffer placed in it. `Err` with the
 /// statistic to count and why.
 pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (usize, String)> {
+    place_in_budget(device, start, len, None)
+}
+
+fn place_in_budget(
+    device: &ID3D12Device, start: u64, len: u64,
+    budget: Option<(&AtomicU64, u64)>,
+) -> Result<Placed, (usize, String)> {
     let at = start & !(K64 - 1);
-    let end = (start + len.max(1)).next_multiple_of(K64);
+    let end = start.checked_add(len.max(1)).and_then(|end| end.checked_add(K64 - 1))
+        .map(|end| end & !(K64 - 1)).ok_or_else(|| (3, "buffer range overflows".into()))?;
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     let i = match regions.iter().position(|r| r.start <= at && end <= r.end) {
         Some(i) => i,
         None => {
-            let region = open_region(device, at, end)?;
+            if let Some((used, cap)) = budget {
+                if crate::host::available_physical_ram().is_some_and(|free| free < 512 << 20) {
+                    return Err((3, "mapped-view import deferred under physical-memory pressure".into()));
+                }
+                if end - at > cap.saturating_sub(used.load(Ordering::Relaxed)) {
+                    return Err((3, "mapped-view lifetime budget exhausted".into()));
+                }
+            }
+            let region = open_region_with_extent(device, at, end, budget.is_some())?;
+            if let Some((used, _)) = budget {
+                // Kept for the process lifetime: the existing importer leaves
+                // its private view mapped while D3D12 can still name its pages.
+                // A failed later buffer placement must not uncharge this pin.
+                used.fetch_add(region.end - region.start, Ordering::Relaxed);
+            }
             regions.push(region);
             let n = regions.len() - 1;
             let r = &regions[n];
@@ -169,7 +194,7 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
 
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
 /// a view of ours of the same pages.
-fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usize, String)> {
+fn open_region_with_extent(device: &ID3D12Device, at: u64, end: u64, exact: bool) -> Result<Region, (usize, String)> {
     let Some((first, bytes, section, offset)) = stretch(at as usize, (end - at) as usize) else {
         return Err((3, format!("not one stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
     };
@@ -179,7 +204,7 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
     if first < LOW && first + bytes > LOW {
         bytes = LOW.saturating_sub(first);
     }
-    if bytes > MOST {
+    if exact || bytes > MOST {
         // Only what was asked for.
         offset += at - first;
         (first, bytes) = (at, end - at);
@@ -286,6 +311,7 @@ pub(crate) fn copied(dst: usize, src: usize, len: usize) {
 /// For the frame-rate line: what is in place, and what of ours read or
 /// wrote it on the CPU per frame.
 pub(crate) fn log(frames: f64) {
+    views::log();
     if !on() {
         return;
     }
