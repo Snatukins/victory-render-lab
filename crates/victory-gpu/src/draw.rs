@@ -70,6 +70,7 @@ fn is_depth_companion(stencil: &View, depth: &View) -> bool {
 
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
+    pub(crate) writes: crate::pipeline::writes::Writes,
     groups: Vec<TableGroup>,
     // Direct entries can interleave slots. Preserve their declaration order
     // when recording resource reads, writes, and transitions.
@@ -127,7 +128,7 @@ impl TablePlan {
             group.by_descriptor.sort_unstable();
             group.by_descriptor.dedup_by_key(|item| item.0);
         }
-        Self { groups, direct }
+        Self { groups, direct, writes: Default::default() }
     }
 }
 
@@ -410,30 +411,67 @@ fn in_place_alone() -> bool {
 
 /// Since the last line: indirect executions with arguments in place, those
 /// clamped alone for it, and the 1 MiB ranges they came from (diagnostics).
-static IN_PLACE_INDIRECT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-static IN_PLACE_RANGES: std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 3]>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+#[derive(Debug, Default, PartialEq, Eq)]
+struct InPlaceCounts {
+    executions: [u64; 2],
+    ranges: std::collections::BTreeMap<u64, [u64; 3]>,
+}
+
+impl InPlaceCounts {
+    fn record(&mut self, arguments: u64, kind: u32, ordered: bool) {
+        self.executions[0] += 1;
+        self.executions[1] += u64::from(ordered);
+        let slot = match kind { 2 => 1, 10 => 2, _ => 0 };
+        self.ranges.entry(arguments >> 20).or_default()[slot] += 1;
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (count, more) in self.executions.iter_mut().zip(other.executions) { *count += more; }
+        for (at, counts) in other.ranges {
+            let total = self.ranges.entry(at).or_default();
+            for (count, more) in total.iter_mut().zip(counts) { *count += more; }
+        }
+    }
+}
+
+type LocalInPlaceCounts = std::sync::Arc<std::sync::Mutex<InPlaceCounts>>;
+static IN_PLACE_THREADS: std::sync::Mutex<Vec<LocalInPlaceCounts>> = std::sync::Mutex::new(Vec::new());
+thread_local! {
+    // Thousands of draw calls used to contend for one global map (and two
+    // shared atomic counters). Only the periodic log reader crosses threads now.
+    static IN_PLACE_LOCAL: LocalInPlaceCounts = {
+        let counts = std::sync::Arc::new(std::sync::Mutex::new(InPlaceCounts::default()));
+        IN_PLACE_THREADS.lock().unwrap_or_else(|e| e.into_inner()).push(counts.clone());
+        counts
+    };
+}
 
 /// An indirect execution of `kind` with its arguments at `arguments` in place.
 fn in_place_indirect(arguments: u64, kind: u32) {
-    IN_PLACE_INDIRECT[0].fetch_add(1, Ordering::Relaxed);
-    IN_PLACE_INDIRECT[1].fetch_add(u64::from(in_place_order()), Ordering::Relaxed);
-    let slot = match kind {
-        2 => 1,
-        10 => 2,
-        _ => 0,
-    };
-    let mut ranges = IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner());
-    ranges.entry(arguments >> 20).or_default()[slot] += 1;
+    let ordered = in_place_order();
+    IN_PLACE_LOCAL.with(|counts| {
+        counts.lock().unwrap_or_else(|e| e.into_inner()).record(arguments, kind, ordered);
+    });
+}
+
+fn take_in_place_counts() -> InPlaceCounts {
+    let mut total = InPlaceCounts::default();
+    IN_PLACE_THREADS.lock().unwrap_or_else(|e| e.into_inner()).retain(|thread| {
+        let counts = std::mem::take(&mut *thread.lock().unwrap_or_else(|e| e.into_inner()));
+        total.merge(counts);
+        // A finished recording thread gets one last drain before its map goes.
+        std::sync::Arc::strong_count(thread) > 1
+    });
+    total
 }
 
 /// With the frame line: indirect executions with arguments in place per
 /// frame over `frames`, and the ranges most of them came from.
 pub(crate) fn in_place_indirect_line(frames: f64) {
-    let [all, alone] = [0, 1].map(|i| IN_PLACE_INDIRECT[i].swap(0, Ordering::Relaxed));
+    let InPlaceCounts { executions: [all, alone], ranges } = take_in_place_counts();
     if all == 0 {
         return;
     }
-    let ranges = std::mem::take(&mut *IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner()));
     let mut by: Vec<(u64, [u64; 3])> = ranges.into_iter().collect();
     by.sort_by_key(|(_, n)| std::cmp::Reverse(n.iter().sum::<u64>()));
     let top: Vec<String> = by
@@ -580,9 +618,17 @@ pub(crate) struct State {
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
-    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_srv_slots: std::collections::HashMap<
+        (usize, u64),
+        RootSlot,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
     /// Root UAVs bound as one-view tables in this list, likewise.
-    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_uav_slots: std::collections::HashMap<
+        (usize, u64),
+        RootSlot,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -2051,7 +2097,7 @@ impl State {
                         None
                     }
                 };
-                if !self.root_uav(list, address, param, compute, writes) {
+                if !self.root_uav(list, address, param, compute, writes && crate::pipeline::writes::tracks(t.stores, t.tables.writes.root(slot), write_skip())) {
                     return false;
                 }
             }
@@ -2771,7 +2817,16 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
-        let pass = host.begin_texture_pass();
+        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        static SINGLE_PASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let coalesce = *SINGLE_PASS.get_or_init(|| {
+            std::env::var_os("VICTORY_TEXTURE_PASS_SINGLE").is_some_and(|value| value == "1")
+        });
+        let pass = if coalesce && !required {
+            host.try_begin_texture_pass()?
+        } else {
+            host.begin_texture_pass()
+        };
         // Room again: the slots held back while the card was full are due
         // now (`full_card_pass`).
         if room {
@@ -2796,7 +2851,6 @@ impl State {
         if room {
             host.texture_slots_waiting(frame);
         }
-        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
@@ -3984,7 +4038,7 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool, can_write: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -3996,7 +4050,7 @@ impl State {
             return;
         };
         if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
+            readable_for(list, u.kind, &view, can_write, self.pipeline);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
@@ -4042,7 +4096,7 @@ impl State {
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
+                self.table_entry(list, &group.entries[e], compute, plan.writes.table(group.slot, group.entries[e].table_offset_dwords));
             }
         }
         let mut made = Few::default();
@@ -4064,20 +4118,19 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let mut selected: Vec<u32> = group
-                .indexed
-                .iter()
-                .map(|index| {
-                    let constant = self.user_value(
-                        compute,
-                        index.constant_slot,
-                        RootType::Constants,
-                        index.constant_dword,
-                    );
-                    // The shader adds i32 byte offsets and shifts by 5.
-                    index.byte_offset.wrapping_add(constant << index.shift) / 32
-                })
-                .collect();
+            // VIctory-NVIDIA 0a68f4ac: keep the common small selection on
+            // the stack, with the existing unbounded spill for large ones.
+            let mut selected: Few<u32, 16> = Few::default();
+            for index in &group.indexed {
+                let constant = self.user_value(
+                    compute,
+                    index.constant_slot,
+                    RootType::Constants,
+                    index.constant_dword,
+                );
+                // The shader adds i32 byte offsets and shifts by 5.
+                selected.push(index.byte_offset.wrapping_add(constant << index.shift) / 32);
+            }
             selected.sort_unstable();
             selected.dedup();
             let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
@@ -4120,10 +4173,10 @@ impl State {
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
-                        readable(list, u.kind, &view);
+                        readable_for(list, u.kind, &view, plan.writes.table(u.slot, u.table_offset_dwords), self.pipeline);
                     }
                 }
-                for k in selected {
+                for &k in selected.iter() {
                     if group.entry(k).is_some() {
                         continue;
                     }
@@ -4131,7 +4184,7 @@ impl State {
                     if let Some(view) = crate::descriptor::view(handle)
                         && let Some(kind) = view_kind(&view)
                     {
-                        readable(list, kind, &view);
+                        readable_for(list, kind, &view, group.entry(k).is_none_or(|u| plan.writes.table(u.slot, u.table_offset_dwords)), self.pipeline);
                     }
                 }
                 let depth = TESTED_DEPTH.get().1;
@@ -4201,7 +4254,7 @@ impl State {
                             }
                         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
                             TESTED_DEPTH.set((tested.0, false));
-                            let (_, deferred) = crate::residency::upload_deferred_during(|| readable(list, kind, &view));
+                            let (_, deferred) = crate::residency::upload_deferred_during(|| readable_for(list, kind, &view, group.entry(k).is_none_or(|u| plan.writes.table(u.slot, u.table_offset_dwords)), self.pipeline));
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
                             read = !deferred;
@@ -4264,7 +4317,7 @@ impl State {
                         let (_, deferred) = crate::residency::upload_deferred_during(|| {
                             host.make_at(index, &view);
                             if let Some(kind) = kind {
-                                readable(list, kind, &view);
+                                readable_for(list, kind, &view, group.entry(k).is_none_or(|u| plan.writes.table(u.slot, u.table_offset_dwords)), self.pipeline);
                             }
                         });
                         // The title's slot is a table's: out of the queue
@@ -5043,6 +5096,34 @@ impl<T: Copy, const N: usize> Few<T, N> {
             self.many.push(what);
         }
     }
+
+    /// Deduplicate adjacent sorted entries without allocating. The spill
+    /// path may move back inline; a later push still preserves every entry.
+    fn dedup(&mut self)
+    where
+        T: PartialEq,
+    {
+        if self.many.is_empty() {
+            if self.len < 2 {
+                return;
+            }
+            let mut write = 1;
+            for read in 1..self.len {
+                if self.few[read] != self.few[write - 1] {
+                    self.few[write] = self.few[read];
+                    write += 1;
+                }
+            }
+            self.len = write;
+        } else {
+            self.many.dedup();
+            if self.many.len() <= N {
+                self.len = self.many.len();
+                self.few[..self.len].copy_from_slice(&self.many);
+                self.many.clear();
+            }
+        }
+    }
 }
 
 impl<T, const N: usize> std::ops::Deref for Few<T, N> {
@@ -5094,6 +5175,10 @@ impl RecordHash {
 }
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
+    readable_for(list, kind, view, true, 0);
+}
+
+fn readable_for(list: &HostList, kind: ResourceType, view: &View, can_write: bool, _pipeline: usize) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
@@ -5104,13 +5189,14 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
-            if STORES.get() || !write_skip() {
+            if crate::pipeline::writes::tracks(STORES.get(), can_write, write_skip()) {
                 #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(address, len, 0);
+                crate::host::wide_write(address, len, _pipeline);
                 shadow.gpu_writes(list, address, len);
             } else {
                 #[cfg(feature = "diagnostics")]
                 {
+                    if STORES.get() && !can_write { crate::pipeline::writes::skipped(len); }
                     crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
                     crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, len);
                 }
@@ -5476,6 +5562,33 @@ mod record_hash_tests {
     use super::{Few, RecordHash};
 
     #[test]
+    fn inline_descriptor_selections_match_vec_without_truncating_large_tables() {
+        for length in 0..=96usize {
+            for kinds in [1, 3, 16, 17, 64] {
+                let values: Vec<u32> = (0..length).map(|i| ((i * 37 + 11) % kinds) as u32).collect();
+                let mut expected = values.clone();
+                let mut selected: Few<u32, 16> = Few::default();
+                for &value in &values {
+                    selected.push(value);
+                }
+                if length <= 16 {
+                    assert_eq!(selected.many.capacity(), 0);
+                }
+                selected.sort_unstable();
+                selected.dedup();
+                expected.sort_unstable();
+                expected.dedup();
+                assert_eq!(&*selected, expected.as_slice(), "length={length}, distinct={kinds}");
+                for value in 100..120 {
+                    selected.push(value);
+                    expected.push(value);
+                }
+                assert_eq!(&*selected, expected.as_slice());
+            }
+        }
+    }
+
+    #[test]
     fn a_few_things_are_kept_in_order_however_many() {
         for n in 0..10u32 {
             let mut few: Few<u32, 4> = Few::default();
@@ -5508,5 +5621,77 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+#[cfg(test)]
+mod in_place_accounting_tests {
+    use super::InPlaceCounts;
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::time::{Duration, Instant};
+
+    fn sample(i: usize, thread: usize) -> (u64, u32, bool) {
+        ((((i / 13 + thread) % 56) as u64) << 20, [0, 1, 2, 10][i % 4], i % 3 != 0)
+    }
+
+    fn run(shared: bool, calls: usize) -> (Duration, InPlaceCounts) {
+        const THREADS: usize = 6;
+        let first = Arc::new(Mutex::new(InPlaceCounts::default()));
+        let maps: Vec<_> = (0..THREADS).map(|_| if shared { first.clone() } else { Arc::new(Mutex::new(InPlaceCounts::default())) }).collect();
+        let ready = Barrier::new(THREADS);
+        let began = Instant::now();
+        std::thread::scope(|scope| {
+            for (thread, map) in maps.iter().enumerate() {
+                let ready = &ready;
+                scope.spawn(move || {
+                    ready.wait();
+                    for i in 0..calls {
+                        let (address, kind, ordered) = sample(i, thread);
+                        map.lock().unwrap().record(address, kind, ordered);
+                    }
+                });
+            }
+        });
+        let elapsed = began.elapsed();
+        let mut total = InPlaceCounts::default();
+        for map in maps.iter().take(if shared { 1 } else { THREADS }) {
+            total.merge(std::mem::take(&mut *map.lock().unwrap()));
+        }
+        (elapsed, total)
+    }
+
+    #[test]
+    fn per_thread_indirect_counts_merge_without_loss() {
+        let mut expected = InPlaceCounts::default();
+        for thread in 0..6 {
+            for i in 0..1_003 {
+                let (address, kind, ordered) = sample(i, thread);
+                expected.record(address, kind, ordered);
+            }
+        }
+        assert_eq!(run(false, 1_003).1, expected);
+        assert_eq!(run(true, 1_003).1, expected);
+        let mut drained = std::mem::take(&mut expected);
+        assert_eq!(expected, InPlaceCounts::default());
+        drained.merge(expected);
+        assert_eq!(drained.executions[0], 6_018);
+    }
+
+    #[test]
+    #[ignore = "CPU contention measurement; run by name with --ignored --nocapture"]
+    fn bench_in_place_accounting_contention() {
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        for _ in 0..5 {
+            let (before, a) = run(true, 100_000);
+            let (after, b) = run(false, 100_000);
+            assert_eq!(a, b);
+            old.push(before);
+            new.push(after);
+        }
+        old.sort_unstable();
+        new.sort_unstable();
+        let (a, b) = (old[2].as_secs_f64() * 1e3, new[2].as_secs_f64() * 1e3);
+        eprintln!("indirect range accounting, six threads, 600000 calls, median of five: shared map {a:.2} ms; per-thread maps {b:.2} ms; change {:+.1}%", (b / a - 1.0) * 100.0);
     }
 }

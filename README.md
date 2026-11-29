@@ -9,7 +9,7 @@
 ![Windows D3D12](https://img.shields.io/badge/Windows-Direct3D%2012-blue)
 ![GPLv3](https://img.shields.io/badge/license-GPLv3-purple)
 
-[Why this exists](#why-this-exists) · [Results](#local-results) · [Roadmap](#roadmap) · [Setup](#getting-started) · [Credits](#credits)
+[Why this exists](#why-this-exists) · [Progress](#progress) · [Roadmap](#roadmap) · [Setup](#getting-started) · [Credits](#credits)
 
 </div>
 
@@ -21,18 +21,40 @@ When an Xbox game runs through VIctory on a PC, the compatibility layer translat
 
 This branch matters because a renderer that works on high-end hardware is only the starting point for those players. Our local milestone is a lit story scene with characters and scenery visible. The next milestone is keeping that image intact while making each frame substantially cheaper.
 
-## Local results
+## Progress
 
-**The opening world reached the screen on the RTX 4060.** In the latest captured local run, Lucia, her hair, nearby characters, interior surfaces, and the sunlit yard were visible in the presented image. An earlier local capture showed geometry in the intermediate buffers and a black presented frame. Reaching the visible scene is the project's clearest rendering milestone so far.
+<p align="center"><img src="docs/progress/frame-time.svg" alt="Standing frame time by change" width="640"></p>
 
 | Check | Progress | Evidence |
 | :--- | :--- | :--- |
-| **Opening milestones** | ![Opening milestones, 80%](docs/progress/opening.svg) | Boot, title card, visible character, and lit environment observed. Repeatable completion at the performance target is open. |
-| **World speed** | ![World speed, 3.7% of target](docs/progress/world-speed.svg) | The last 17 logged samples had a median of **1.1 FPS** against a **30 FPS** development target. Range **0.2–3.0 FPS**. |
-| **Full story and feature coverage** | ![Unmeasured](https://img.shields.io/badge/coverage-unmeasured-lightgrey) | No local mission-by-mission or feature-by-feature audit has been completed. |
-| **Current shader coverage** | ![Unmeasured](https://img.shields.io/badge/coverage-unmeasured-lightgrey) | The integrated revision still needs a fresh shader census. |
+| **Opening milestones** | ![Opening milestones, 80%](docs/progress/opening.svg) | Boot, title cards, a visible character and a lit scene observed in every recorded run. Repeatable completion at the performance target is open. |
+| **World speed** | ![World speed, 15.0% of target](docs/progress/world-speed.svg) | Standing in the cell: **221.6 ms median = 4.5 FPS** against a **30 FPS** target (4.51 / 30 = 15.0 %). The first build on this PC reached 1.1 FPS (3.7 %). |
+| **Full story and feature coverage** | ![Unmeasured](https://img.shields.io/badge/coverage-unmeasured-lightgrey) | No mission-by-mission or feature-by-feature audit has been done. |
+| **Shader coverage** | ![Unmeasured](https://img.shields.io/badge/coverage-unmeasured-lightgrey) | The integrated revision still needs a fresh shader census. |
 
-**Local run configuration.** RTX 4060, Series S profile, DLSS Quality, a 1920×1080 window cap, a 40 ms texture staging budget, and the launcher's shader-skip profile. The capture confirms a visible scene, and the log still shows major frame-time spikes and dropped indirect commands.
+**How the numbers are made.** FPS = 1000 / median frame ms. Progress = FPS / 30. Each gain below is
+the mean of matched A/B phases inside one run (same scene, settings and draw counts within 5 %):
+
+| Change | Standing median | FPS | Gain | Status |
+| :--- | ---: | ---: | ---: | :--- |
+| Start of mid-tier work (`VICTORY_FILL_TITLE=0`) | 239.5 ms | 4.18 | n/a | reference |
+| `VICTORY_FILL_TITLE=2`, 9 of 9 pairs over 3 runs | 221.6 ms | 4.51 | **-7.5 %** | default on the 4060 profile |
+| Ray-binning skip `VICTORY_RT_BINNING_SKIP=1` | 214.6 ms | 4.66 | about -4 % more | opt-in, one run, near noise |
+| DLSS Performance instead of Balanced | -9 % | n/a | -9 % | opt-in, costs sharpness |
+
+Frame generation is off in every run, so these are rendered frames. The remaining cost is the GPU
+(about 180 of 225 ms), so the next large gain needs GPU work, not CPU waits.
+
+**What was measured and ruled out** (one write-up each in [docs](docs/)): [texture lag](docs/texture-look-250-2026-11-29.md)
+follows the title's own streaming speed, not the look interval; [memory](docs/midtier-track3-memory-2026-11-29.md)
+does not page while standing and does not explain the 450-580 ms hitches; [Track 1 waits](docs/midtier-track1-2026-11-29.md)
+are worth at most 25-40 ms; [GPU time by pass](docs/midtier-track1-2026-11-29.md) is led by shadow masks (5.6 %).
+Still open: the glowing white/violet eyes in close-ups (intermittent, [capture](docs/midtier-track5-capture-2026-11-29.md)),
+dark characters from the missing ray-traced light ([ambient 1.0](docs/ambient-1-0-2026-11-29.md)), flat textures at scene starts.
+
+**Local run configuration.** RTX 4060 8 GB, Ryzen 5 5600, 16 GB RAM, Series S profile, 1920×1080 output,
+DLSS Balanced, frame generation off, `VICTORY_AMBIENT=0.8`. Launch options live in
+[docs/launch-options-4060.md](docs/launch-options-4060.md).
 
 ## What this repo adds
 
@@ -71,6 +93,7 @@ Set `game_dir` in `victory.toml` to your title directory. See [local test proced
 
 - **[Snatukins](https://github.com/Snatukins)** leads VIctory Render Lab, including the RTX 4060 renderer integration, launcher and pipeline-cache work, and local graphics and performance testing.
 - **Marvisak and the VIctory contributors** built the compatibility layer. **Taynan Piza / TaynanGT and the Vice-Tay contributors** developed the imported renderer baseline. **Maxime Cambou** contributed NVIDIA profile tuning and reduced CPU waits for compatible fills.
+- **Claude** (Anthropic's AI assistant) co-authored the measurement, analysis and documentation work in the mid-tier commits (see their `Co-Authored-By` lines).
 - Original authorship and imported commits are preserved. See the [full upstream contributor credits](docs/credits.md) and [GPL-3.0-or-later license](LICENSE).
 
 [VIctory upstream](https://github.com/Marvisak/VIctory) · [Vice-Tay upstream](https://github.com/TaynanGT/Vice-Tay)

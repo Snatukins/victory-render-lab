@@ -859,6 +859,14 @@ fn log_memory() {
             WALKING.store(false, Relaxed);
         }
     }
+    let growth = crate::residency::growth_statistics();
+    tracing::info!(
+        granted_mib_since_start = growth[0] >> 20,
+        physical_refusal_attempts = growth[1],
+        commit_refusal_attempts = growth[2],
+        counter_refusal_attempts = growth[3],
+        "optional allocation activity (cumulative grants/refusal attempts, not live memory)"
+    );
     let kept = crate::pipeline::kept();
     tracing::info!(
         "memory kept beside the lines below: {} shader containers {:.0} MB, {} translations \
@@ -1042,10 +1050,11 @@ fn log_memory() {
     tracing::info!(
         "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
          memory that is in more than one window, and is copied once for each); host lists never \
-         reset since they were made: {}",
+         reset since they were made: {}; cross-cell holder lookups reused: {} (not unique saved bytes)",
         mb(copies[3]),
         mb(crate::shadow::window_cover()),
         lists[3],
+        crate::shadow::cross_cell_hits(),
     );
     if memory_categories() {
         let fields: &[(&str, u64)] = &[
@@ -1537,8 +1546,8 @@ pub(crate) fn log(frames: f64) {
     }
     tracing::info!(
         "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
-         for its barriers on buffers; {:.0} indirect commands bounded (a dispatch of ours between two \
-         such waits each); barrier experiment {}",
+         for its barriers on buffers; {:.0} indirect commands bounded (scratch transitions and leading \
+         UAV waits retained); barrier experiment {}",
         c[C::WaitsForGroups as usize],
         c[C::WaitsForBuffers as usize],
         c[C::IndirectBounded as usize],

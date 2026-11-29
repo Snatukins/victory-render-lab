@@ -7,7 +7,8 @@
 //!    signature, the graphics state). The library is saved under the cache
 //!    folder; the host refuses a library of another adapter or driver, and
 //!    an entry whose description differs, so neither is ever used. NVIDIA
-//!    pipelines with static samplers use the driver's own cache instead.
+//!    pipelines with static samplers reuse entries only when their initial
+//!    priming established known positions; those positions also salt the key.
 //! 2. The title pipelines a run drew or dispatched with are listed by a key
 //!    known when the title creates them (their shader containers and
 //!    graphics state); the next run hands those to the workers at
@@ -605,17 +606,31 @@ pub(crate) fn pipeline(
     Ok(pso)
 }
 
-/// The NVIDIA driver can restore a pipeline with static sampler indices from
-/// the process that stored it. When the next process creates samplers in a
-/// different order, the pipeline can pick the wrong filter or address mode.
-/// `VICTORY_LIBRARY_STATIC_SAMPLERS=1` enables library reuse for comparison.
-pub(super) fn allows_static_samplers(host: &crate::host::Host) -> bool {
-    const NVIDIA: u32 = 0x10DE;
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    *ALLOWED.get_or_init(|| {
-        host.adapter_vendor_id() != Some(NVIDIA)
-            || std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS").is_some_and(|value| value == "1")
-    })
+/// Static-sampler library entries are safe on NVIDIA only when all sampler
+/// positions came from the initial ordered priming. Keep the explicit override
+/// for comparison; `0` disables reuse, `1` accepts even unknown positions.
+pub(super) fn allows_static_samplers(host: &crate::host::Host, primed: bool) -> bool {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    let forced = *OVERRIDE.get_or_init(|| std::env::var("VICTORY_LIBRARY_STATIC_SAMPLERS").ok().map(|v| v.trim() == "1"));
+    static_sampler_policy(host.adapter_vendor_id(), primed, forced)
+}
+
+fn static_sampler_policy(vendor: Option<u32>, primed: bool, forced: Option<bool>) -> bool {
+    forced.unwrap_or(vendor.is_some_and(|v| v != 0x10DE) || primed)
+}
+
+/// Explicitly salt the cache name, without thread-local state leaking between
+/// nested pipeline creation. Old unkeyed entries cannot be mistaken for these.
+pub(super) fn with_sampler_places(name: String, places: Option<&[u32]>) -> String {
+    let Some(places) = places.filter(|p| !p.is_empty()) else { return name };
+    let mut h = blake3::Hasher::new();
+    h.update(b"victory static sampler positions v1\0");
+    h.update(name.as_bytes());
+    h.update(&(places.len() as u64).to_le_bytes());
+    for place in places {
+        h.update(&place.to_le_bytes());
+    }
+    h.finalize().to_hex()[..32].to_owned()
 }
 
 /// Writes the library and the early list if pipelines were added since the
@@ -825,6 +840,9 @@ pub(crate) fn slow(key: &str) -> bool {
 /// The title pipeline with `key` took `ms` to make.
 pub(crate) fn note_time(key: &str, ms: u64) {
     if ms < SLOW_MS {
+        if slow_ones().as_mut().and_then(|s| s.remove(key)).is_some() {
+            USED_CHANGED.store(true, Ordering::Relaxed);
+        }
         return;
     }
     let mut slow = slow_ones();
@@ -876,6 +894,40 @@ pub(crate) fn note_used(key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampler_cache_policy_is_conservative_for_unprimed_or_unknown_devices() {
+        for vendor in [None, Some(0x10DE)] {
+            assert!(!static_sampler_policy(vendor, false, None));
+            assert!(static_sampler_policy(vendor, true, None));
+        }
+        assert!(static_sampler_policy(Some(0x1002), false, None));
+        assert!(!static_sampler_policy(Some(0x1002), true, Some(false)));
+        assert!(static_sampler_policy(Some(0x10DE), false, Some(true)));
+    }
+
+    #[test]
+    fn reordered_sampler_positions_cannot_reuse_a_library_entry() {
+        let plain = name("compute", b"root", &[b"cs"], "");
+        let key = with_sampler_places(plain.clone(), Some(&[0, 3]));
+        assert_ne!(key, plain);
+        assert_eq!(key, with_sampler_places(plain.clone(), Some(&[0, 3])));
+        assert_ne!(key, with_sampler_places(plain.clone(), Some(&[3, 0])));
+        assert_ne!(key, with_sampler_places(plain.clone(), Some(&[0, 3, 1])));
+        assert_eq!(plain, with_sampler_places(plain.clone(), None));
+        assert_eq!(plain, with_sampler_places(plain.clone(), Some(&[])));
+    }
+
+    #[test]
+    fn a_cached_quick_pipeline_leaves_the_slow_queue() {
+        let key = "sampler-cache-quick-pipeline-test";
+        note_time(key, SLOW_MS + 1);
+        assert!(slow(key));
+        note_time(key, SLOW_MS);
+        assert!(slow(key));
+        note_time(key, 3);
+        assert!(!slow(key));
+    }
 
     #[test]
     fn bypassing_the_library_calls_pipeline_creation() {

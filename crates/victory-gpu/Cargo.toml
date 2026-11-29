@@ -22,6 +22,7 @@ victory-shader = { workspace = true, features = ["host"] }
 blake3.workspace = true
 
 [dev-dependencies]
+victory-formats = { workspace = true, features = ["bcpack-gpu-fixtures"] }
 tempfile.workspace = true
 
 [features]

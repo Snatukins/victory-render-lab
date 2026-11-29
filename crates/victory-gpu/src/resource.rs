@@ -1597,6 +1597,68 @@ pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
 }
 
+/// Adapted from VIctory-NVIDIA cfa18bfb. Small UAV-only textures can be
+/// read AND written solely through bindless indices, so no command ever
+/// names the resource to trigger ordinary lazy creation (terrain page
+/// tables are one example). Keep targets/depth and large UAVs lazy.
+///
+/// Count every mip, array slice and 3D slice with checked arithmetic.
+/// first_level * 4/3 undercounts narrow textures; never let overflow or
+/// a very large array turn a large allocation into an eligible small one.
+#[cfg(windows)]
+fn made_with_view(desc: &ResourceDesc, most: u64) -> bool {
+    if most == 0
+        || !(2..=4).contains(&desc.dimension)
+        || desc.flags & 0x7 != 0x4
+        || desc.width == 0
+        || desc.height == 0
+        || desc.depth_or_array_size == 0
+        || desc.sample_count > 1
+        || (desc.dimension == 2 && desc.height != 1)
+    {
+        return false;
+    }
+    let Some((bytes, block)) = element(desc.format) else { return false };
+    let mips = mip_count(desc);
+    if mips == 0 || mips > 64 {
+        return false;
+    }
+    let mut total = 0u64;
+    for mip in 0..mips {
+        let width = (desc.width >> mip).max(1).div_ceil(block);
+        let height = (u64::from(desc.height) >> mip).max(1).div_ceil(block);
+        let slices = if desc.dimension == TEXTURE_3D {
+            (u64::from(desc.depth_or_array_size) >> mip).max(1)
+        } else {
+            u64::from(desc.depth_or_array_size)
+        };
+        let Some(level) = width.checked_mul(height).and_then(|v| v.checked_mul(slices)).and_then(|v| v.checked_mul(bytes)) else {
+            return false;
+        };
+        let Some(all) = total.checked_add(level) else { return false };
+        if all > most {
+            return false;
+        }
+        total = all;
+    }
+    total != 0
+}
+
+#[cfg(windows)]
+fn unordered_view_limit(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024).min(16 * 1024) << 10
+}
+
+/// Per-resource texel limit, not a reservation or a total GPU budget.
+/// Defaults to 1 MiB; 0 restores lazy creation. Clamp overrides to 16 MiB
+/// on this mid-tier path; normal D3D12 allocation/refusal handling remains.
+#[cfg(windows)]
+pub(crate) fn made_with_its_view(this: This) -> bool {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| unordered_view_limit(std::env::var("VICTORY_UNORDERED_NOW_KB").ok().as_deref()));
+    !this.is_null() && most != 0 && made_with_view(&resource(this).desc, most)
+}
+
 /// Whether `this` is a texture whose host copy is not made yet (and may
 /// still be): a descriptor slot written with a view of it waits
 /// (`crate::descriptor::make_waiting`).
@@ -1859,7 +1921,32 @@ pub(crate) fn targets_room_kept() -> u64 {
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
-    most.saturating_sub(targets)
+    static PEAK_MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let peak_mode = *PEAK_MODE.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_TARGET_RESERVE_PEAK").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(most_mb = most >> 20, "trial render-target reserve scales with peak target bytes (VICTORY_TARGET_RESERVE_PEAK)");
+        }
+        on
+    });
+    if peak_mode {
+        static PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let peak = PEAK.fetch_max(targets, Relaxed).max(targets);
+        targets_kept_from_peak(most, targets, peak)
+    } else {
+        most.saturating_sub(targets)
+    }
+}
+
+/// VIctory-NVIDIA's peak-based reserve, made opt-in here until a matched
+/// 16 GB RAM/8 GB VRAM trial. This is unused VRAM headroom, not allocated
+/// memory: reducing it can permit MORE allocation, not reduce system RAM.
+/// Keep half the observed high-water mark for growth, a 256 MiB startup
+/// minimum, and the original configured maximum. Never forget a peak when
+/// a transient render target is released.
+#[cfg(any(windows, test))]
+fn targets_kept_from_peak(most: u64, targets: u64, peak: u64) -> u64 {
+    peak.saturating_add(peak / 2).max(256 << 20).min(most).saturating_sub(targets)
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -2755,6 +2842,7 @@ fn reclaim_pending_tiles() {
 /// A host copy made without memory of its own (`crate::tiles`), as a
 /// submission-time step of a list holds it.
 #[cfg(windows)]
+#[derive(Clone)]
 pub(crate) struct OnDemand(std::sync::Arc<HostTexture>);
 
 // SAFETY: the host texture is named only in queue calls, which any thread
@@ -3503,6 +3591,115 @@ pub(crate) fn test_buffer(width: u64) -> This {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn peak_target_reserve_scales_with_resolution_without_forgetting_scene_peaks() {
+        const MIB: u64 = 1 << 20;
+        let most = 3072 * MIB;
+        assert_eq!(targets_kept_from_peak(most, 0, 0), 256 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 390 * MIB, 390 * MIB), 195 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 1402 * MIB, 1402 * MIB), 701 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 2900 * MIB, 2900 * MIB), 172 * MIB);
+        // A scene's targets fell again: preserve the high-water allowance.
+        assert_eq!(targets_kept_from_peak(most, 390 * MIB, 1402 * MIB), 1713 * MIB);
+        assert_eq!(targets_kept_from_peak(0, 390 * MIB, 1402 * MIB), 0);
+        assert_eq!(targets_kept_from_peak(128 * MIB, 0, 0), 128 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 4096 * MIB, 4096 * MIB), 0);
+        assert_eq!(targets_kept_from_peak(u64::MAX, 0, u64::MAX), u64::MAX);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a native D3D12 hardware device; run explicitly"]
+    fn a_bindless_page_table_is_created_by_its_view_without_a_named_draw() {
+        let heap = crate::descriptor::host::HostHeap::new(false, 4).expect("native D3D12 device required");
+        let null = std::ptr::null();
+        let desc = ResourceDesc { flags: 4, ..texture(256, 256, 57, 6) };
+        let mut title_texture = null;
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut title_texture), S_OK);
+        assert!(host_waits(title_texture), "resource starts lazy");
+        assert!(hosted(title_texture, false).is_none());
+        let mut words = [0u32; 4];
+        let handle = words.as_mut_ptr() as u64;
+        crate::descriptor::create_srv(null, title_texture, null.cast(), handle);
+        // This temporary CPU slot is not registered as a title shader
+        // heap. Mirror it as heap synchronization does, not as a draw.
+        assert!(host_waits(title_texture));
+        assert!(heap.mirror(0, handle, false).is_some());
+        assert!(!host_waits(title_texture));
+        assert!(hosted(title_texture, false).is_some(), "heap synchronization must create the UAV resource");
+        let (view, deferred) = crate::residency::upload_deferred_during(|| heap.mirror(0, handle, true));
+        assert!(view.is_some() && !deferred);
+        assert!(heap.texture_slot_made_from(0, handle));
+        assert_eq!(slot::<Release>(title_texture, 0x10)(title_texture), 0);
+
+        // A large UAV follows the same registration/synchronization path
+        // but must remain lazy. No named draw is needed for either check.
+        let desc = ResourceDesc { flags: 4, ..texture(1024, 1024, 57, 1) };
+        let mut large = null;
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut large), S_OK);
+        crate::descriptor::create_srv(null, large, null.cast(), handle);
+        assert!(heap.mirror(1, handle, false).is_some());
+        assert!(host_waits(large));
+        assert!(hosted(large, false).is_none());
+        assert_eq!(slot::<Release>(large, 0x10)(large), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn small_bindless_uavs_get_created_but_large_or_named_targets_do_not() {
+        let page_table = ResourceDesc { flags: 4, ..texture(256, 256, 57, 6) };
+        let bytes = 174_720;
+        assert!(made_with_view(&page_table, bytes));
+        assert!(!made_with_view(&page_table, bytes - 1));
+        assert!(!made_with_view(&page_table, 0));
+        for flags in [0, 1, 2, 5, 6, 7] {
+            assert!(!made_with_view(&ResourceDesc { flags, ..page_table }, 1 << 20));
+        }
+        assert!(!made_with_view(&ResourceDesc { flags: 4, ..buffer(4096) }, 1 << 20));
+        assert!(!made_with_view(&ResourceDesc { flags: 4, ..texture(2560, 1440, 10, 1) }, 1 << 20));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bindless_uav_limit_counts_narrow_mips_arrays_and_volume_slices() {
+        // Eight texels then 4, 2, 1: almost twice level 0, not 4/3.
+        let narrow = ResourceDesc { flags: 4, ..texture(8, 1, 61, 4) };
+        assert!(!made_with_view(&narrow, 14));
+        assert!(made_with_view(&narrow, 15));
+        assert!(made_with_view(&ResourceDesc { mip_levels: 0, ..narrow }, 15));
+        let array = ResourceDesc { depth_or_array_size: 7, ..narrow };
+        assert!(!made_with_view(&array, 104));
+        assert!(made_with_view(&array, 105));
+        // 4^3 + 2^3 + 1 = 73 texels; 3D depth shrinks per level.
+        let volume = ResourceDesc { dimension: TEXTURE_3D, flags: 4, depth_or_array_size: 4, ..texture(4, 4, 61, 3) };
+        assert!(!made_with_view(&volume, 72));
+        assert!(made_with_view(&volume, 73));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bindless_uav_limit_counts_block_tails_and_rejects_overflow() {
+        let bc = ResourceDesc { flags: 4, ..texture(4, 4, 71, 3) };
+        assert!(!made_with_view(&bc, 23));
+        assert!(made_with_view(&bc, 24));
+        let invalid = ResourceDesc { width: u64::MAX, height: u32::MAX, format: 2, ..bc };
+        assert!(!made_with_view(&invalid, u64::MAX));
+        for invalid in [ResourceDesc { width: 0, ..bc }, ResourceDesc { height: 0, ..bc }, ResourceDesc { depth_or_array_size: 0, ..bc }, ResourceDesc { format: 0, ..bc }, ResourceDesc { sample_count: 4, ..bc }, ResourceDesc { mip_levels: 65, ..bc }] {
+            assert!(!made_with_view(&invalid, u64::MAX));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bindless_uav_limit_overrides_cannot_wrap_or_enable_unbounded_creation() {
+        assert_eq!(unordered_view_limit(None), 1 << 20);
+        assert_eq!(unordered_view_limit(Some("0")), 0);
+        assert_eq!(unordered_view_limit(Some(" 128 ")), 128 << 10);
+        assert_eq!(unordered_view_limit(Some("-1")), 1 << 20);
+        assert_eq!(unordered_view_limit(Some("invalid")), 1 << 20);
+        assert_eq!(unordered_view_limit(Some("18446744073709551615")), 16 << 20);
+    }
+
     use super::*;
     use crate::object::slot;
 

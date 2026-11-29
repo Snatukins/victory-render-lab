@@ -147,6 +147,25 @@ pub(crate) struct Translated {
 }
 
 #[cfg(windows)]
+/// The title's own name of a program (`CS_ScreenProbes_TemporalResolve_..`): the first
+/// identifier in the container that starts with a stage prefix. Only for logs, so that
+/// profile hashes can be told in passes; `None` if the container names none.
+fn program_name(container: &[u8]) -> Option<&str> {
+    const PREFIXES: [&[u8; 3]; 8] = [b"CS_", b"VS_", b"PS_", b"MS_", b"AS_", b"GS_", b"HS_", b"DS_"];
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut at = 0;
+    while at + 3 <= container.len() {
+        if PREFIXES.iter().any(|p| &container[at..at + 3] == *p) && (at == 0 || !ident(container[at - 1])) {
+            let len = container[at..].iter().take(96).take_while(|&&b| ident(b)).count();
+            if len >= 8 {
+                return std::str::from_utf8(&container[at..at + len]).ok();
+            }
+        }
+        at += 1;
+    }
+    None
+}
+
 impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
@@ -176,6 +195,7 @@ impl Shader {
                     Ok(t) => tracing::info!(
                         stage = self.stage,
                         hash = %self.hash,
+                        name = program_name(&self.container).unwrap_or(""),
                         user_data = t.host.user_data.len(),
                         samplers = t.host.samplers.len(),
                         "shader translated"
@@ -221,6 +241,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let binding_writes = writes::Writes::for_container(container);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -231,7 +252,8 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    let mut tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    tables.writes = binding_writes;
     Ok(Translated {
         host,
         threads,
@@ -886,6 +908,9 @@ static FUNCTIONS: Table<24> = {
 pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
+pub(crate) mod samplers;
+#[cfg(windows)]
+pub(crate) mod writes;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]
@@ -921,6 +946,14 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_program_is_named_by_its_first_stage_prefixed_identifier() {
+        let named = [&b"\0\x01junk"[..], b"xCS_notme", b"\0CS_ScreenProbes_TemporalResolve_a911 tail", b"\0PS_Later_Name"].concat();
+        assert_eq!(super::program_name(&named), Some("CS_ScreenProbes_TemporalResolve_a911"));
+        assert_eq!(super::program_name(b"no names here, CS_abc and xVS_embedded_inside"), None);
+        assert_eq!(super::program_name(b""), None);
+    }
+
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn direct_prepare_capture_identifies_an_unset_pipeline() {

@@ -171,7 +171,7 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
     for item in items {
         match item {
             Late::Run(flight) => {
-                for (shadow, ranges) in &flight.back {
+                for (shadow, ranges) in flight.back.iter().chain(&flight.direct_writes) {
                     out.extend(ranges.iter().map(|&(from, to)| Writer {
                         shadow: Some(shadow.clone()),
                         from,
@@ -179,7 +179,7 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                         copy: false,
                     }));
                 }
-                out.extend(flight.texture_back_ranges.iter().map(|&(from, to)| Writer {
+                out.extend(flight.readback_write_ranges.iter().map(|&(from, to)| Writer {
                     shadow: None,
                     from,
                     to,
@@ -670,6 +670,25 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
 /// write is there: the one they all write it through, or without any the
 /// one shaders would be given.
 fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
+    holder_with_imports(writers, from, to, false, "imported destination is kept on the old path")
+}
+
+fn source_holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let allow = *ON.get_or_init(|| crate::switch::on("VICTORY_INPLACE_GPU_READS"));
+    // Diagnostics: `VICTORY_AB` flips it while the title runs.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let allow = crate::ab::pick("VICTORY_INPLACE_GPU_READS").unwrap_or(allow);
+    holder_with_imports(writers, from, to, allow, "imported source is disabled")
+}
+
+fn holder_with_imports(
+    writers: &[Writer],
+    from: usize,
+    to: usize,
+    allow: bool,
+    disabled: &'static str,
+) -> Result<Arc<Shadow>, &'static str> {
     let mut found: Option<&Arc<Shadow>> = None;
     for w in writers.iter().filter(|w| meet((w.from, w.to), (from, to))) {
         match (&w.shadow, found) {
@@ -683,8 +702,19 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
         None => crate::shadow::find(from as u64, (to - from) as u64).ok_or("no host copy of it")?,
     };
     let (start, len) = shadow.span();
-    if shadow.in_place() || (from as u64) < start || to as u64 > start + len {
+    if (from as u64) < start || to as u64 > start + len {
         return Err("no host copy holds all of it");
+    }
+    // Only GPU reads of private imports. Destinations and mapped/aliased
+    // title sections retain their old conservative path. The flight's Arc
+    // keeps this exact imported allocation alive through the ordered copy.
+    if shadow.in_place() {
+        if !allow {
+            return Err(disabled);
+        }
+        if crate::inplace::cover(from, to - from) != crate::inplace::Cover::None {
+            return Err("imported source aliases mapped title memory");
+        }
     }
     Ok(shadow)
 }
@@ -1179,7 +1209,7 @@ impl Host {
             let from = match held.get(&(read_src, len)) {
                 Some(from) => from.clone(),
                 None => {
-                    let from = holder(&writers, read_src, read_src + len)?;
+                    let from = source_holder(&writers, read_src, read_src + len)?;
                     held.insert((read_src, len), from.clone());
                     from
                 }

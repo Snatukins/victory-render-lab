@@ -27,6 +27,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod admission;
+
+use admission::EarlyMemoryGate;
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
@@ -57,28 +60,100 @@ pub(crate) struct Pending {
 /// Pipelines made before the title entered, on its own D3D12 device.
 static PRIMED: OnceLock<HashMap<String, Arc<HostPipeline>>> = OnceLock::new();
 
-pub(super) fn prime(pipelines: Vec<Pending>, jobs: usize) -> usize {
+/// Cooperative limits: already-running driver calls finish before startup resumes.
+#[derive(Clone, Copy)]
+pub struct PrimeLimits {
+    pub max_growth_mb: u64,
+    pub min_free_mb: u64,
+    pub min_commit_mb: u64,
+    pub max_seconds: u64,
+}
+
+impl Default for PrimeLimits {
+    fn default() -> Self {
+        Self { max_growth_mb: 384, min_free_mb: 1024, min_commit_mb: 2048, max_seconds: 120 }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct PrimeReport {
+    pub ready: usize,
+    pub refused: usize,
+    pub skipped: usize,
+    pub deferred: usize,
+    pub private_growth_mb: u64,
+    pub stopped: Option<&'static str>,
+}
+
+/// Refuse new work when counters cannot be read rather than guessing at headroom.
+fn prime_stop(
+    limits: PrimeLimits,
+    elapsed: Duration,
+    initial_private: Option<u64>,
+    sample: Option<(u64, u64, u64, u64, u64, u64)>,
+) -> Option<&'static str> {
+    const MIB: u64 = 1 << 20;
+    if elapsed >= Duration::from_secs(limits.max_seconds) {
+        return Some("startup time budget");
+    }
+    let (Some(initial), Some((_, private, free, commit, _, _))) = (initial_private, sample) else {
+        return Some("memory counters unavailable");
+    };
+    if free / MIB < limits.min_free_mb {
+        Some("physical RAM reserve")
+    } else if commit / MIB < limits.min_commit_mb {
+        Some("commit reserve")
+    } else if private.saturating_sub(initial) / MIB >= limits.max_growth_mb {
+        Some("private memory growth budget")
+    } else {
+        None
+    }
+}
+
+static PRIME_REUSES: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn prime(pipelines: Vec<Pending>, jobs: usize, limits: PrimeLimits) -> PrimeReport {
+    let began = Instant::now();
+    let initial_private = crate::host::ram_sample().map(|s| s.1);
+    let mut report = PrimeReport::default();
     let primed = PRIMED.get_or_init(|| {
-        let next = AtomicUsize::new(0);
+        // Serialize claims and their memory checks; never hold this during a driver call.
+        let next = Mutex::new((0usize, None));
         std::thread::scope(|scope| {
-            let work = || {
-                while let Some(pipeline) = pipelines.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    if pipeline.left_out.is_none() {
-                        pipeline.make();
+            let work = || loop {
+                let index = {
+                    let mut next = next.lock().unwrap_or_else(|e| e.into_inner());
+                    if next.0 == pipelines.len() || next.1.is_some() {
+                        return;
                     }
+                    next.1 = prime_stop(limits, began.elapsed(), initial_private, crate::host::ram_sample());
+                    if next.1.is_some() {
+                        return;
+                    }
+                    let index = next.0;
+                    next.0 += 1;
+                    index
+                };
+                let pipeline = &pipelines[index];
+                if pipeline.left_out.is_none() {
+                    pipeline.make();
                 }
             };
-            for _ in 1..jobs.min(pipelines.len()) {
+            for _ in 1..jobs.clamp(1, 4).min(pipelines.len()) {
                 scope.spawn(work);
             }
             work();
         });
-        pipelines
-            .into_iter()
-            .filter_map(|p| Some((p.key, p.made.into_inner()??)))
-            .collect()
+        report.stopped = next.into_inner().unwrap_or_else(|e| e.into_inner()).1;
+        report.skipped = pipelines.iter().filter(|p| p.left_out.is_some()).count();
+        report.refused = pipelines.iter().filter(|p| matches!(p.made.get(), Some(None))).count();
+        report.deferred = pipelines.iter().filter(|p| p.left_out.is_none() && p.made.get().is_none()).count();
+        pipelines.into_iter().filter_map(|p| Some((p.key, p.made.into_inner()??))).collect()
     });
-    primed.len()
+    report.ready = primed.len();
+    report.private_growth_mb = initial_private.zip(crate::host::ram_sample())
+        .map_or(0, |(initial, sample)| sample.1.saturating_sub(initial) >> 20);
+    report
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -87,7 +162,29 @@ fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
         .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
 }
 
+/// The programs that sort the title's ray requests into bins. Without BVH the rays they sort find
+/// nothing; the profile put these three at about 6 % of the GPU's time (RTX 4060).
+fn ray_binning(shaders: &[Arc<Shader>]) -> bool {
+    [
+        &b"CS_ScreenProbes_EvaluateRayRequests_RayBinning"[..],
+        b"CS_ScreenProbes_TraceRays_RayBinning",
+        b"CS_RaytraceVBuffer_RayBinning",
+    ]
+    .iter()
+    .any(|name| named(shaders, name))
+}
+
 fn left_out(shaders: &[Arc<Shader>], skip_hashes: &[String]) -> Option<&'static str> {
+    // `VICTORY_RT_BINNING_SKIP=1` (off by default, an image-quality trade to be judged by eye): also
+    // leave out the ray-binning programs while the ray-tracing builder is off.
+    static SKIP_RT_BINNING: OnceLock<bool> = OnceLock::new();
+    let skip_binning = *SKIP_RT_BINNING.get_or_init(|| {
+        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        !builder && std::env::var_os("VICTORY_RT_BINNING_SKIP").is_some_and(|v| v == "1")
+    });
+    if skip_binning && ray_binning(shaders) {
+        return Some("ray binning without BVH, left out");
+    }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
         let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
@@ -179,6 +276,10 @@ impl Pending {
             && let Some(pipeline) = PRIMED.get().and_then(|primed| primed.get(&key))
         {
             let _ = made.set(Some(pipeline.clone()));
+            let reuses = PRIME_REUSES.fetch_add(1, Ordering::Relaxed) + 1;
+            if reuses <= 4 || reuses.is_multiple_of(100) {
+                tracing::info!(reuses, key, "reused a host pipeline prepared before title startup");
+            }
         }
         Pending {
             screen,
@@ -507,6 +608,7 @@ fn slow_limit(workers: usize) -> usize {
 }
 
 struct Queue {
+    memory: EarlyMemoryGate,
     /// Requested passes over the screen: before all others, and the only ones
     /// [`SCREEN_WORKERS`] take.
     screen: VecDeque<Arc<Pending>>,
@@ -521,6 +623,7 @@ struct Queue {
 impl Queue {
     const fn new() -> Self {
         Self {
+            memory: EarlyMemoryGate::new(),
             screen: VecDeque::new(),
             early: VecDeque::new(),
             slow: VecDeque::new(),
@@ -559,10 +662,20 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
-        // An early entry can have been promoted and claimed already.
+    fn pop(&mut self, screens_only: bool, slow_limit: usize, allow_early: bool) -> Option<Arc<Pending>> {
+        // Keep deferred entries intact. Promotion still makes them immediately
+        // eligible in requested/screen; discard their stale early references.
+        // Confirmed scene producers retain their existing early preparation.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
-            std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
+            loop {
+                let index = list.iter().position(|p| {
+                    p.queue_state.load(Ordering::Relaxed) != EARLY || allow_early || p.scene_input
+                })?;
+                let p = list.remove(index)?;
+                if p.queue_state.load(Ordering::Relaxed) == EARLY {
+                    return Some(p);
+                }
+            }
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
@@ -617,12 +730,55 @@ fn start(p: &Arc<Pending>, priority: u8) {
 const SCREEN_WORKERS: usize = 2;
 
 fn next(screens_only: bool, slow_limit: usize) -> Arc<Pending> {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    next_with(&QUEUE, &AVAILABLE, screens_only, slow_limit, |queue| {
+        static GUARD: OnceLock<bool> = OnceLock::new();
+        let enabled = *GUARD.get_or_init(|| {
+            let enabled = std::env::var_os("VICTORY_PIPELINE_MEMORY_GUARD").is_none_or(|v| v != "0");
+            tracing::info!(enabled, "memory admission for speculative pipeline compilation");
+            enabled
+        });
+        if !enabled {
+            return true;
+        }
+        let was_paused = queue.memory.paused();
+        let allowed = queue.memory.allows(Instant::now(), || {
+            crate::host::ram_sample().map(|s| (s.2, s.3))
+        });
+        if was_paused != queue.memory.paused() {
+            let sample = queue.memory.sample();
+            tracing::info!(
+                paused = !allowed,
+                physical_free_mib = sample.map(|s| s.0 >> 20),
+                available_commit_mib = sample.map(|s| s.1 >> 20),
+                early_entries = queue.early.len(),
+                slow_entries = queue.slow.len(),
+                "speculative pipeline memory admission changed; requested and scene producers remain eligible"
+            );
+        }
+        allowed
+    })
+}
+
+/// A timed recheck is essential: memory can recover while no new frame or
+/// pipeline is submitted. Requested work still wakes the same condition variable.
+fn next_with(
+    queued: &Mutex<Queue>,
+    available: &Condvar,
+    screens_only: bool,
+    slow_limit: usize,
+    mut admit: impl FnMut(&mut Queue) -> bool,
+) -> Arc<Pending> {
+    let mut queue = queued.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit) {
+        let allow_early = screens_only || admit(&mut queue);
+        if let Some(p) = queue.pop(screens_only, slow_limit, allow_early) {
             return p;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        queue = if !screens_only && !allow_early && (!queue.early.is_empty() || !queue.slow.is_empty()) {
+            available.wait_timeout(queue, admission::RESAMPLE).unwrap_or_else(|e| e.into_inner()).0
+        } else {
+            available.wait(queue).unwrap_or_else(|e| e.into_inner())
+        };
     }
 }
 
@@ -713,6 +869,22 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn priming_stops_at_time_memory_and_headroom_limits() {
+        let limits = PrimeLimits::default();
+        let gib = 1 << 30;
+        let sample = (0, 400 << 20, 3 * gib, 3 * gib, 16 * gib, 20 * gib);
+        assert_eq!(prime_stop(limits, Duration::from_secs(1), Some(300 << 20), Some(sample)), None);
+        assert_eq!(prime_stop(limits, Duration::from_secs(120), Some(300 << 20), Some(sample)), Some("startup time budget"));
+        let low_ram = (0, 400 << 20, 512 << 20, 3 * gib, 16 * gib, 20 * gib);
+        assert_eq!(prime_stop(limits, Duration::ZERO, Some(300 << 20), Some(low_ram)), Some("physical RAM reserve"));
+        let low_commit = (0, 400 << 20, 3 * gib, gib, 16 * gib, 20 * gib);
+        assert_eq!(prime_stop(limits, Duration::ZERO, Some(300 << 20), Some(low_commit)), Some("commit reserve"));
+        let grown = (0, 700 << 20, 3 * gib, 3 * gib, 16 * gib, 20 * gib);
+        assert_eq!(prime_stop(limits, Duration::ZERO, Some(300 << 20), Some(grown)), Some("private memory growth budget"));
+        assert_eq!(prime_stop(limits, Duration::ZERO, None, Some(sample)), Some("memory counters unavailable"));
+    }
 
     #[test]
     fn configured_pool_limits_slow_precompilation() {
@@ -812,11 +984,116 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), Some(false));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
 
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &requested));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &promoted));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, true).unwrap(), &requested));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, true).unwrap(), &promoted));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &earlier));
-        assert!(queue.pop(false, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, true).unwrap(), &earlier));
+        assert!(queue.pop(false, 1, true).is_none());
+    }
+
+    #[test]
+    fn memory_pause_keeps_work_queued_and_promotion_claims_it_once() {
+        let early = Arc::new(Pending::new(Vec::new(), None));
+        let slow = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&early, EARLY, false), Some(true));
+        assert_eq!(queue.push_as(&slow, EARLY, true), Some(true));
+        assert!(queue.pop(false, 1, false).is_none());
+        for pending in [&early, &slow] {
+            assert_eq!(pending.queue_state.load(Ordering::Relaxed), EARLY);
+            assert!(pending.made.get().is_none());
+        }
+        assert_eq!(queue.slow_now, 0);
+        assert_eq!(queue.push_as(&early, REQUESTED, false), Some(false));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, false).unwrap(), &early));
+        assert!(queue.pop(false, 1, false).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, true).unwrap(), &slow));
+        assert_eq!(queue.slow_now, 1);
+        assert!(queue.pop(false, 1, true).is_none());
+    }
+
+    #[test]
+    fn memory_pause_preserves_scene_screen_and_head_map_work() {
+        let early = Arc::new(Pending::new(Vec::new(), None));
+        let mut scene = Pending::new(Vec::new(), None);
+        scene.scene_input = true;
+        let scene = Arc::new(scene);
+        let mut screen = Pending::new(Vec::new(), None);
+        screen.screen = true;
+        let screen = Arc::new(screen);
+        let head = Arc::new(head_map_pipeline(true));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&early, EARLY, false), Some(true));
+        assert_eq!(queue.push_as(&scene, EARLY, false), Some(true));
+        assert_eq!(queue.push_as(&screen, REQUESTED, false), Some(true));
+        assert_eq!(queue.push_as(&head, REQUESTED, false), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(true, 1, false).unwrap(), &head));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, false).unwrap(), &screen));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, false).unwrap(), &scene));
+        assert!(queue.pop(false, 1, false).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, true).unwrap(), &early));
+    }
+
+    #[test]
+    fn a_paused_worker_rechecks_memory_without_a_frame_or_notification() {
+        let pending = Arc::new(Pending::new(Vec::new(), None));
+        let queue = Mutex::new(Queue::new());
+        assert_eq!(queue.lock().unwrap().push_as(&pending, EARLY, false), Some(true));
+        let available = Condvar::new();
+        let recovered = AtomicBool::new(false);
+        let (entered, began) = std::sync::mpsc::sync_channel(1);
+        let (finished, result) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut first = true;
+                let p = next_with(&queue, &available, false, 1, |_| {
+                    if first {
+                        first = false;
+                        entered.send(()).unwrap();
+                    }
+                    recovered.load(Ordering::Relaxed)
+                });
+                finished.send(p).unwrap();
+            });
+            began.recv_timeout(Duration::from_secs(2)).unwrap();
+            let before = result.recv_timeout(Duration::from_millis(20));
+            recovered.store(true, Ordering::Relaxed);
+            let after = result.recv_timeout(Duration::from_secs(2));
+            // Release the worker even if the timed recovery check regresses.
+            available.notify_all();
+            assert!(matches!(before, Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+            assert!(Arc::ptr_eq(&after.unwrap(), &pending));
+        });
+    }
+
+    #[test]
+    fn a_request_wakes_a_paused_worker_and_leaves_speculation_pending() {
+        let early = Arc::new(Pending::new(Vec::new(), None));
+        let requested = Arc::new(Pending::new(Vec::new(), None));
+        let queue = Mutex::new(Queue::new());
+        assert_eq!(queue.lock().unwrap().push_as(&early, EARLY, false), Some(true));
+        let available = Condvar::new();
+        let (entered, began) = std::sync::mpsc::sync_channel(1);
+        let (finished, result) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut first = true;
+                let p = next_with(&queue, &available, false, 1, |_| {
+                    if first {
+                        first = false;
+                        entered.send(()).unwrap();
+                    }
+                    false
+                });
+                finished.send(p).unwrap();
+            });
+            began.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(queue.lock().unwrap().push_as(&requested, REQUESTED, false), Some(true));
+            available.notify_all();
+            assert!(Arc::ptr_eq(&result.recv_timeout(Duration::from_secs(2)).unwrap(), &requested));
+        });
+        assert_eq!(early.queue_state.load(Ordering::Relaxed), EARLY);
+        assert!(early.made.get().is_none());
     }
 
     #[test]
@@ -830,16 +1107,16 @@ mod tests {
         assert_eq!(queue.push_as(&quick, EARLY, false), Some(true));
         // The quick one first, then one long one at a time; one a draw asks
         // for waits for nobody.
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &quick));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &long));
-        assert!(queue.pop(false, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, true).unwrap(), &quick));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, true).unwrap(), &long));
+        assert!(queue.pop(false, 1, true).is_none());
         assert_eq!(queue.push_as(&asked, REQUESTED, true), Some(false));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &asked));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, true).unwrap(), &asked));
         assert!(!asked.was_slow.load(Ordering::Relaxed));
-        assert!(queue.pop(false, 1).is_none());
+        assert!(queue.pop(false, 1, true).is_none());
         queue.slow_now -= 1;
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &longer));
-        assert!(queue.pop(false, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, true).unwrap(), &longer));
+        assert!(queue.pop(false, 1, true).is_none());
     }
 
     /// Passes over the screen go before all others, and workers of their own
@@ -855,9 +1132,9 @@ mod tests {
         let mut queue = Queue::new();
         assert_eq!(queue.push(&world, REQUESTED), Some(true));
         assert_eq!(queue.push(&screen, REQUESTED), Some(true));
-        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
-        assert!(queue.pop(true, 1).is_none());
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+        assert!(Arc::ptr_eq(&queue.pop(true, 1, true).unwrap(), &screen));
+        assert!(queue.pop(true, 1, true).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, true).unwrap(), &world));
     }
 
     #[test]
@@ -874,9 +1151,9 @@ mod tests {
         assert_eq!(queue.push(&control, REQUESTED), Some(true));
         assert_eq!(queue.push(&head, REQUESTED), Some(true));
         assert_eq!(queue.push(&head, REQUESTED), None);
-        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &head));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &screen));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &control));
+        assert!(Arc::ptr_eq(&queue.pop(true, 1, true).unwrap(), &head));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, true).unwrap(), &screen));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, true).unwrap(), &control));
     }
 
     #[test]
@@ -956,6 +1233,20 @@ mod tests {
             probe: None,
             translated: OnceLock::from(None),
         })
+    }
+
+    #[test]
+    fn ray_binning_programs_are_found_by_the_name_in_their_container() {
+        let binning = Arc::new(Shader {
+            stage: "compute",
+            hash: "00000000000000aa".to_owned(),
+            container: b"\0\0CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar_1234\0".to_vec(),
+            ambient: None,
+            probe: None,
+            translated: OnceLock::from(None),
+        });
+        assert!(ray_binning(&[binning]));
+        assert!(!ray_binning(&[compute_shader("00000000000000bb")]));
     }
 
     fn head_map_pipeline(wait: bool) -> Pending {

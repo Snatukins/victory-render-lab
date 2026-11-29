@@ -43,6 +43,9 @@ use crate::host::{HostList, host, transition};
 pub(crate) mod batch;
 
 const SOURCE: &str = r#"
+#ifndef CLAMP_THREADS
+#define CLAMP_THREADS 64
+#endif
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
 cbuffer Record : register(b0) {
     uint kind;
@@ -73,13 +76,22 @@ static const uint GROUPS = 1u << 20;
 // round for each record of a window, and in memory the CPU maps (where the
 // budget was, and is with VICTORY_INDIRECT_CARD_BUDGET=0) every atomic
 // crosses the bus on a card of its own.
-groupshared uint costs[64];
-groupshared uint fits[64];
+#if CLAMP_THREADS > 1
+groupshared uint costs[CLAMP_THREADS];
+groupshared uint fits[CLAMP_THREADS];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+#endif
 [RootSignature(RS)]
-[numthreads(64, 1, 1)]
+[numthreads(CLAMP_THREADS, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+#if CLAMP_THREADS == 1
+    // One record needs no shared-memory exchange with idle lanes.
+    uint costs[1];
+    uint fits[1];
+    uint largest_asked;
+    uint all_asked;
+#endif
     uint eff_count = records;
     bool ahead = (has_count & 2u) != 0;
     if ((has_count & 1u) != 0) {
@@ -141,20 +153,27 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         groups = g;
     }
     costs[gi] = cost;
+#if CLAMP_THREADS > 1
     GroupMemoryBarrierWithGroupSync();
+#endif
     if (active && kind > 2) {
         // Diagnostics, in the budget buffer's next words (below): the
         // largest group count a mesh record asked for, and the groups
         // asked in all.
         uint was;
+#if CLAMP_THREADS > 1
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
+#else
+        largest_asked = asked;
+        all_asked = min(asked, 1u << 24);
+#endif
     }
     // The group's own records: none for a group past a count buffer's
     // count (an execution may ask for thousands and count a few), which
     // touches the budget not at all, as its threads did not before.
     uint first = id.x - gi;
-    uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
+    uint n = eff_count > first ? min((uint)CLAMP_THREADS, eff_count - first) : 0u;
     if (gi == 0 && n > 0) {
         // What the records charge, from `before` on, in lane order: a
         // record that does not fit whole runs empty and takes the rest
@@ -201,7 +220,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             budget.InterlockedMax(16, biggest, told);
         }
     }
+#if CLAMP_THREADS > 1
     GroupMemoryBarrierWithGroupSync();
+#endif
     if (gi == 0 && kind > 2 && n > 0) {
         uint was;
         budget.InterlockedMax(4, largest_asked, was);
@@ -261,6 +282,32 @@ fn make() -> windows::core::Result<Clamp> {
 
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     make_from(device, SOURCE)
+}
+
+/// The same limits and budget code, specialized for exactly one record.
+/// Keep the regular shader for windows and if specialization fails.
+fn make_single_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
+    make_from(device, &format!("#define CLAMP_THREADS 1\n{SOURCE}"))
+}
+
+fn clamp_for(records: u32) -> Option<&'static Clamp> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SINGLE: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_SINGLE_THREAD").is_some_and(|v| v == "1"));
+    if records == 1 && on {
+        let single = SINGLE.get_or_init(|| {
+            let device = &host()?.device;
+            match make_single_for(device) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::warn!(error = %e, "single-record clamp unavailable; using the regular shader");
+                    None
+                }
+            }
+        });
+        if let Some(c) = single.as_ref() { return Some(c); }
+    }
+    clamp()
 }
 
 /// The most groups in x that an indirect dispatch runs as the title asks:
@@ -398,7 +445,7 @@ pub(crate) fn bound(
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    let (c, budget, dst) = (clamp_for(spec.2)?, list.budget()?, list.indirect_scratch(bytes)?);
     clamp_into(list, c, &dst, budget, src, count, spec, false).then_some(dst)
 }
 
@@ -436,12 +483,22 @@ fn clamp_into(
     spec: (u32, u32, u32),
     ahead: bool,
 ) -> bool {
+    #[cfg(feature = "diagnostics")]
+    list.profile_marker(|| format!("argument clamp kind {} stride {} records {} ahead {}", spec.0, spec.1, spec.2, ahead));
     let before = list.indirect_state(dst);
     let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
     if recorded {
         list.indirect_readable(dst);
     }
     recorded
+}
+
+/// Keep the former global post-clamp UAV barrier for comparisons. The
+/// scratch transition orders its own writes before indirect reads; only our
+/// next clamp reads the budget, after that clamp's leading UAV barrier.
+fn post_clamp_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_POST_WAIT").is_none_or(|v| v != "0"))
 }
 
 /// Records the clamp into `dst`, which is in state `before` (common, or
@@ -453,12 +510,27 @@ fn clamp_into(
 fn record_clamp_as(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    ahead: bool,
+) -> bool {
+    record_clamp_with_post_wait(c, l, dst, budget, src, count, spec, ahead, post_clamp_wait())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_with_post_wait(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
     ahead: bool,
+    post_wait: bool,
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -511,7 +583,7 @@ fn record_clamp_as(
     // it out of `INDIRECT_ARGUMENT` orders this clamp's writes after every
     // earlier execution's reads of the scratch buffer; nothing else writes it.
     // Diagnostics: counted; `VICTORY_BARRIER_TEST=indirect` leaves the two
-    // waits for every earlier shader write out (the state changes stay).
+    // waits for earlier shader writes out (the state changes stay).
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     #[cfg(feature = "diagnostics")]
@@ -544,7 +616,10 @@ fn record_clamp_as(
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
-        l.ResourceBarrier(&second[skip..]);
+        // The transition alone makes the scratch UAV writes visible to
+        // ExecuteIndirect. Budget writes are consumed only by a later
+        // clamp, whose leading global UAV barrier remains in place.
+        l.ResourceBarrier(&second[usize::from(!waits || !post_wait)..]);
     }
     true
 }
@@ -677,7 +752,7 @@ void main() {
         }
 
         /// On the software adapter, or the first one (for measurements).
-        fn on(software: bool) -> Option<Self> {
+        pub(crate) fn on(software: bool) -> Option<Self> {
             let turn = warp_turn();
             // SAFETY: plain DXGI query and D3D12 test harness setup.
             unsafe {
@@ -3080,6 +3155,81 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         assert_eq!((memory[0], memory[TABLE as usize / 4]), (JOBS, 0xffff_ffff));
     }
 
+    /// Consecutive clamps reuse one scratch buffer and one budget. Removing
+    /// the trailing global wait must preserve empty-count behavior, garbage
+    /// rejection, payload words, and the budget shared by all command kinds.
+    #[test]
+    fn post_clamp_transition_matches_global_wait_on_warp_and_hardware() {
+        for software in [true, false] {
+            let Some(mut gpu) = WarpHarness::on(software) else { continue };
+            let single = make_single_for(&gpu.device).expect("single-record clamp must compile");
+            let cases: [(u32, [u32; 8]); 8] = [
+                (2, [3, 1, 1, 11, 12, 13, 14, 15]),
+                (10, [519, 1, 1, 21, 22, 23, 24, 25]),
+                (0, [100, 2, 31, 32, 33, 34, 35, 36]),
+                (1, [1 << 22, u32::MAX, 41, u32::MAX - 5, 43, 44, 45, 46]),
+                (2, [u32::MAX, u32::MAX, u32::MAX, 51, 52, 53, 54, 55]),
+                (10, [u32::MAX, 1, 1, 61, 62, 63, 64, 65]),
+                (1, [1 << 22, u32::MAX, 71, 72, 73, 74, 75, 76]),
+                (2, [1, 1, 1, 81, 82, 83, 84, 85]),
+            ];
+            let bytes = (cases.len() * 32) as u64;
+            let (src, src_ptr, _) = gpu.shared_buffer(bytes);
+            let (count, count_ptr, _) = gpu.shared_buffer(256);
+            let (_budget, budget_ptr, budget_gpu) = gpu.shared_buffer(256);
+            let (back, back_ptr, _) = gpu.shared_buffer(bytes);
+            let dst = gpu.default_uav(256);
+            // SAFETY: mapped buffers cover the initialized records and count.
+            unsafe {
+                for (i, (_, words)) in cases.iter().enumerate() {
+                    std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), src_ptr.add(i * 32), 32);
+                }
+                count_ptr.cast::<u32>().write_volatile(0);
+            }
+            let mut results = Vec::new();
+            for (scalar, post_wait) in [(false, true), (false, false), (true, false)] {
+                let c = if scalar { &single } else { &gpu.clamp };
+                // SAFETY: the previous submission, if any, has completed.
+                unsafe { std::ptr::write_bytes(budget_ptr, 0, 256) };
+                let mut before = D3D12_RESOURCE_STATE_COMMON;
+                for (i, (kind, _)) in cases.iter().enumerate() {
+                    assert!(record_clamp_with_post_wait(
+                        c, &gpu.list, (&dst, before), budget_gpu,
+                        (&src, i as u64 * 32), None, (*kind, 32, 1), false, post_wait,
+                    ));
+                    // An empty count must leave that scratch record untouched.
+                    assert!(record_clamp_with_post_wait(
+                        c, &gpu.list, (&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT), budget_gpu,
+                        (&src, i as u64 * 32), Some((&count, 0)), (*kind, 32, 1), false, post_wait,
+                    ));
+                    // SAFETY: an open list, and live buffers covering the copy.
+                    unsafe {
+                        gpu.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        gpu.list.CopyBufferRegion(&back, i as u64 * 32, &dst, 0, 32);
+                        gpu.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)]);
+                    }
+                    before = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                }
+                // SAFETY: restore the scratch state before the next submission.
+                unsafe { gpu.list.ResourceBarrier(&[transition(&dst, before, D3D12_RESOURCE_STATE_COMMON)]) };
+                gpu.submit_and_wait();
+                // SAFETY: both mapped ranges are read after the fence completed.
+                let result = unsafe {
+                    (std::slice::from_raw_parts(back_ptr.cast::<u32>(), bytes as usize / 4).to_vec(),
+                     std::slice::from_raw_parts(budget_ptr.cast::<u32>(), 5).to_vec())
+                };
+                results.push(result);
+            }
+            assert_eq!(results[0], results[1], "software adapter: {software}");
+            assert_eq!(results[0], results[2], "single-thread, software adapter: {software}");
+            assert_eq!(&results[1].0[..8], &cases[0].1, "the valid first record ran");
+            assert_eq!(results[1].1[1], 519, "mesh diagnostics survived");
+            // SAFETY: source records are still mapped; neither clamp writes them.
+            let source = unsafe { std::slice::from_raw_parts(src_ptr.cast::<u32>(), bytes as usize / 4) };
+            assert_eq!(source, cases.iter().flat_map(|(_, words)| *words).collect::<Vec<_>>());
+        }
+    }
+
     /// A batch clamps records exactly as the clamp of one execution does, of
     /// any kind, sensible or not; they are added to its table after the pass
     /// was recorded; it charges each as often as it is read.
@@ -3089,6 +3239,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             return;
         };
         let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
+        let single = make_single_for(&warp.device).expect("single-record clamp must compile on WARP");
         let kinds = [0u32, 1, 2, 10];
         let values = [0u32, 1, 3, 100, 65_535, 65_536, 1 << 20, (1 << 23) - 1, 1 << 23, 1 << 24, (1 << 26) + 1, u32::MAX];
         // Every kind with many records, in two sources.
@@ -3126,17 +3277,17 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 (0..words as usize).map(|w| unsafe { p.cast::<u32>().add(w).read_volatile() }).collect()
             };
             let mut seen = Vec::new();
-            for batched in [false, true] {
+            for variant in 0..3 {
                 // SAFETY: mapped buffers; nothing runs.
                 unsafe { std::ptr::write_bytes(budget_ptr, 0, 256) };
-                if batched {
+                if variant == 1 {
                     batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu, other_gpu, src_gpu, src_gpu], table_gpu);
                     // SAFETY: the mapped table; the list has not run.
                     let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 2, 0, 0]) };
                     assert_eq!(table.place(1 + i as u64 % 2, offset, *kind), Some(0));
                 } else {
                     assert!(record_clamp_as(
-                        &warp.clamp,
+                        if variant == 2 { &single } else { &warp.clamp },
                         &warp.list,
                         (&dst, D3D12_RESOURCE_STATE_COMMON),
                         budget_gpu,
@@ -3159,6 +3310,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             }
             // (A mesh record that asks for nothing notes nothing.)
             assert_eq!(seen[0], seen[1], "record {i} of kind {kind}: {:?}", records[i].1);
+            assert_eq!(seen[0], seen[2], "single-thread record {i} of kind {kind}: {:?}", records[i].1);
         }
     }
 

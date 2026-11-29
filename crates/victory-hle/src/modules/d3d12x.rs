@@ -18,12 +18,18 @@ extern "system" fn create_device(
     iid: *const Iid,
     out: *mut *const Object,
 ) -> HRESULT {
+    prepare_host_pipeline_creation();
+    device::create(adapter, parameters, iid, out)
+}
+
+/// Installs the title memory hooks and GPU failure reporter before optional
+/// in-process pipeline preparation can create the host device.
+pub fn prepare_host_pipeline_creation() {
     victory_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
     victory_gpu::resource::use_many_page_mapper(super::xmem::map_aliases);
     #[cfg(windows)]
     victory_gpu::on_failure(host_gpu_failed);
-    device::create(adapter, parameters, iid, out)
 }
 
 /// A host GPU failure ends the run like a crash: reported to the crash log,

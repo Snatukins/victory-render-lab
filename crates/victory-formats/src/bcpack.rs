@@ -231,6 +231,7 @@ fn alloc_boxed_array<T: Default, const N: usize>() -> Box<[T; N]> {
 
 /// The format's constant tables.
 pub struct Tables {
+    gpu_bc45: std::sync::OnceLock<std::sync::Arc<[u32]>>,
     models: Box<[ModelTable; MODELS]>,
     /// Pre-positioned 2x2 quad masks (`bits 0..4` and `bits 8..12`) for BC1/BC3c.
     rank1_quad: [u16; 256],
@@ -360,6 +361,34 @@ fn build_ctrl7_meta(ctrl: u16) -> Ctrl7Meta {
 }
 
 impl Tables {
+    /// Immutable GPU tables for the bounded BC4/BC5 compute decoder.
+    /// Arc identity prevents a cached GPU context from mixing different tables.
+    pub fn gpu_bc45_tables(&self) -> std::sync::Arc<[u32]> {
+        self.gpu_bc45.get_or_init(|| {
+            let mut words = Vec::with_capacity(18_552);
+            for model in self.models.iter() {
+                for b in &model.buckets {
+                    words.extend([b.recip as u32,
+                        u32::from(b.eff_start) | (u32::from(b.eff_freq) << 16),
+                        u32::from(b.last_slot) | (u32::from(b.base_sym) << 16),
+                        (b.recip >> 32) as u32]);
+                }
+                for b in model.window.chunks_exact(4) {
+                    words.push(u32::from_le_bytes(b.try_into().unwrap()));
+                }
+            }
+            words.extend(self.rank4_pair.map(u32::from));
+            words.extend(self.rank5_pair.map(u32::from));
+            for b in &self.bc4 {
+                words.extend([u32::from(b.ep[0]) | (u32::from(b.ep[1]) << 8), b.ix as u32, (b.ix >> 32) as u32]);
+            }
+            for b in &self.bc5 {
+                words.extend([u32::from_le_bytes(b.ep), b.ix0 as u32, (b.ix0 >> 32) as u32, b.ix1 as u32, (b.ix1 >> 32) as u32]);
+            }
+            words.into()
+        }).clone()
+    }
+
     /// The tables VIctory ships with.
     pub fn builtin() -> Result<Tables, Error> {
         Tables::parse(include_bytes!("bcpack-tables.bin"))
@@ -533,6 +562,7 @@ impl Tables {
             .collect();
 
         Ok(Tables {
+            gpu_bc45: std::sync::OnceLock::new(),
             models,
             rank1_quad,
             rank3a_pair,
@@ -3732,3 +3762,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(feature = "bcpack-gpu-fixtures")]
+pub mod gpu_fixtures;

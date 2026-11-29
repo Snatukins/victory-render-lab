@@ -379,8 +379,11 @@ pub fn run(
             println!("renderer port 2: {copies} of {} table copies of the title patched", done.len());
         }
     }
-    if execute && let Err(error) = crate::warm::prime_for_run(&shaders.with_file_name("pipelines")) {
-        tracing::warn!(%error, "could not prepare pipelines before starting the title");
+    if execute && std::env::var_os("VICTORY_PRIME_PIPELINES").is_some_and(|value| value == "1") {
+        victory_hle::modules::d3d12x::prepare_host_pipeline_creation();
+        if let Err(error) = crate::warm::prime_for_run(&shaders.with_file_name("pipelines")) {
+            tracing::warn!(%error, "could not prepare pipelines before starting the title");
+        }
     }
     // A ceiling on the working set (VICTORY_WORKING_SET_MB, off without it),
     // before the title touches its memory.
