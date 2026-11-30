@@ -79,7 +79,7 @@ fn merge(a: Link, b: Link) -> Link {
     }
 }
 fn remove(root: Link, key: Key) -> Link {
-    let Some(mut n) = root else { return None };
+    let mut n = root?;
     if key == n.key {
         return merge(n.left.take(), n.right.take());
     }

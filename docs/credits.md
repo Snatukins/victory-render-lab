@@ -12,6 +12,7 @@ left out; `git shortlog -sn --no-merges` gives it for any revision):
 
 - avatarmanz (246, of which 245 are recorded as `local`)
 - Taynan Piza (27)
+- Codex (20, OpenAI's coding agent: 15 as `Codex`, 4 as `Codex Local`, 1 as `codex@localhost`; none of these author emails belongs to a GitHub account, so GitHub's contributor list does not show them)
 - fxceless (17)
 - Duff (16)
 - Marvis (16)

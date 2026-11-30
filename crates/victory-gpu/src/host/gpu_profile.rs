@@ -294,7 +294,7 @@ impl Slot {
         let serial = SERIAL.fetch_add(1, Relaxed);
         let config = config();
         Self {
-            selected: AtomicBool::new(serial % config.every == 0),
+            selected: AtomicBool::new(serial.is_multiple_of(config.every)),
             recorder: Mutex::new(Recorder::new(serial, config)),
         }
     }
@@ -302,7 +302,7 @@ impl Slot {
         let serial = SERIAL.fetch_add(1, Relaxed);
         let config = config();
         *self.recorder.lock().unwrap_or_else(|e| e.into_inner()) = Recorder::new(serial, config);
-        self.selected.store(serial % config.every == 0, Relaxed);
+        self.selected.store(serial.is_multiple_of(config.every), Relaxed);
     }
 }
 
@@ -611,7 +611,7 @@ fn take_snapshots() -> Vec<((u64, u64), u64)> {
         }
     }
     let mut rows: Vec<_> = combined.into_iter().collect();
-    rows.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    rows.sort_unstable_by_key(|r| std::cmp::Reverse(r.1));
     rows
 }
 

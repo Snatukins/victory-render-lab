@@ -34,6 +34,12 @@ const ALLOWED_TEXT_PATHS: &[&str] = &[
     "docs/.nojekyll",
     "docs/index.html",
     "linux/wineserver/view-tree.patch",
+    // The README's progress graphics, written by scripts/gen_progress_svgs.py.
+    "scripts/gen_progress_svgs.py",
+    "docs/progress/banner.svg",
+    "docs/progress/frame-time.svg",
+    "docs/progress/opening.svg",
+    "docs/progress/world-speed.svg",
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.

@@ -5631,7 +5631,7 @@ mod in_place_accounting_tests {
     use std::time::{Duration, Instant};
 
     fn sample(i: usize, thread: usize) -> (u64, u32, bool) {
-        ((((i / 13 + thread) % 56) as u64) << 20, [0, 1, 2, 10][i % 4], i % 3 != 0)
+        ((((i / 13 + thread) % 56) as u64) << 20, [0, 1, 2, 10][i % 4], !i.is_multiple_of(3))
     }
 
     fn run(shared: bool, calls: usize) -> (Duration, InPlaceCounts) {

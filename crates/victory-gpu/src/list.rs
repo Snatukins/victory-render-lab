@@ -825,6 +825,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::full_wait();
         }
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -1600,6 +1602,12 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                     );
                 }
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+                crate::copystat::add(crate::copystat::C::WaitsFromSync, 1);
+                crate::copystat::full_wait();
+                // `VICTORY_BARRIER_TEST=groups` leaves this wait out too.
+                if crate::copystat::barrier_test() & 1 != 0 {
+                    return;
+                }
             }
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
@@ -1883,6 +1891,8 @@ mod state {
 }
 
 fn count_draw() {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::copystat::work();
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     TOTALS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
@@ -1975,6 +1985,8 @@ pub(crate) fn take_indirect() -> u64 {
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::copystat::work();
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     TOTALS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
@@ -2178,6 +2190,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+        crate::copystat::full_wait();
         if crate::copystat::barrier_test() & 1 != 0 {
             return;
         }

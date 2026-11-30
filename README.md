@@ -26,7 +26,7 @@ This branch matters because a renderer that works on high-end hardware is only t
 | Check | Progress | Evidence |
 | :--- | :--- | :--- |
 | **Opening milestones** | ![Opening milestones, 80%](docs/progress/opening.svg) | Boot, title cards, a visible character and a lit scene observed in every recorded run. Repeatable completion at the performance target is open. |
-| **World speed** | ![World speed, 15.0% of target](docs/progress/world-speed.svg) | Standing in the cell: **221.6 ms median = 4.5 FPS** against a **30 FPS** target (4.51 / 30 = 15.0 %). The first build on this PC reached 1.1 FPS (3.7 %). |
+| **World speed** | ![World speed, 21.1% of target](docs/progress/world-speed.svg) | Standing in the cell: **157.7 ms median = 6.3 FPS** against a **30 FPS** target (6.34 / 30 = 21.1 %). The first build on this PC reached 1.1 FPS (3.7 %). |
 | **Full story and feature coverage** | ![Unmeasured](https://img.shields.io/badge/coverage-unmeasured-lightgrey) | No mission-by-mission or feature-by-feature audit has been done. |
 | **Shader coverage** | ![Unmeasured](https://img.shields.io/badge/coverage-unmeasured-lightgrey) | The integrated revision still needs a fresh shader census. |
 
@@ -38,26 +38,45 @@ the mean of matched A/B phases inside one run (same scene, settings and draw cou
 | Start of mid-tier work (`VICTORY_FILL_TITLE=0`) | 239.5 ms | 4.18 | n/a | reference |
 | `VICTORY_FILL_TITLE=2`, 9 of 9 pairs over 3 runs | 221.6 ms | 4.51 | **-7.5 %** | default on the 4060 profile |
 | Ray-binning skip `VICTORY_RT_BINNING_SKIP=1` | 214.6 ms | 4.66 | about -4 % more | opt-in, one run, near noise |
+| Idle ray passes left out `VICTORY_SKIP_IDLE_RT=1` (a later run: 228.8 ms with nothing left out, 4.37 FPS) | 214.3 ms | 4.67 | **-6.3 %** | opt-in `-Fast`, clean in 3 phases |
+| Shadow-mask pass also left out (same run) | 197.1 ms | 5.07 | -13.9 % with the row above | **not shipped**: the GPU reset once |
 | DLSS Performance instead of Balanced | -9 % | n/a | -9 % | opt-in, costs sharpness |
+| Title buffers from 4 MB in card memory, 768 MB pool (same-day control with the 16 MB / 256 MB policy: 229.4 ms, 4.36 FPS) | 157.7 ms | 6.34 | **-31 %** | default on the 4060 profile; one run per side, GPU time 158 to 91 ms |
 
-Frame generation is off in every run, so these are rendered frames. The remaining cost is the GPU
-(about 180 of 225 ms), so the next large gain needs GPU work, not CPU waits.
+Frame generation is off in every run, so these are rendered frames. **Why it is slow, and what the biggest
+fix was.** The console has one pool of fast memory; a PC with 8 GB of card memory and 16 GB of system RAM has two,
+and the translated title treats card buffers as shared system memory by default. Shaders then read and write them
+over the PCIe link, which is far slower than card memory. Our profile inherited a laptop policy that allowed only
+buffers of 16 MB and up (256 MB in all) on the card, so 11 buffers (272 MB) were there and the rest crossed PCIe.
+Allowing buffers from 4 MB up (768 MB in all) puts 45 buffers (498 MB) on the card, which cut GPU time in the cell
+from 158 to 91 ms. It costs about 370 MB of card memory (4.7 of 7.2 GB in use; steady-state free RAM unchanged).
+Builds that run faster than this one mostly have more card memory and RAM to keep everything local, or a faster
+CPU and card; closing that gap on 8 GB and 16 GB is the work here. The GPU is still the limit (about 91 of 158 ms).
 
 **What was measured and ruled out** (one write-up each in [docs](docs/)): [texture lag](docs/texture-look-250-2026-11-29.md)
 follows the title's own streaming speed, not the look interval; [memory](docs/midtier-track3-memory-2026-11-29.md)
 does not page while standing and does not explain the 450-580 ms hitches; [Track 1 waits](docs/midtier-track1-2026-11-29.md)
 are worth at most 25-40 ms; [GPU time by pass](docs/midtier-track1-2026-11-29.md) is led by shadow masks (5.6 %).
+Later the same day ([write-up](docs/gpu-pass-switches-2026-11-29.md)): removing every barrier wait is worth only
+4-5 % (and resets the GPU), nine lowered game quality keys about 5.5 %, moving the 174 MB title heap off the
+system-memory path made frames 10-20 % worse, and leaving out the ray passes that find nothing without BVH is worth
+about 6-7 % (opt-in `-Fast`). The shadow-mask pass is worth about 7 % but is not safe to leave out (one GPU reset).
+The largest gain so far ([write-up](docs/card-buffers-2026-11-30.md)): placing title buffers of 4 MB and up in card
+memory, 229.4 to 157.7 ms. Lowest settings with no 4K interface plane, a bigger pool alone, and turning the panel and
+crash tracing off were within the 5 % run-to-run noise. DLSS Ultra Performance exists (`-Dlss ultra`) but is too soft
+to use.
 Still open: the glowing white/violet eyes in close-ups (intermittent, [capture](docs/midtier-track5-capture-2026-11-29.md)),
 dark characters from the missing ray-traced light ([ambient 1.0](docs/ambient-1-0-2026-11-29.md)), flat textures at scene starts.
 
 **Local run configuration.** RTX 4060 8 GB, Ryzen 5 5600, 16 GB RAM, Series S profile, 1920×1080 output,
-DLSS Balanced, frame generation off, `VICTORY_AMBIENT=0.8`. Launch options live in
+DLSS Balanced, frame generation off, `VICTORY_AMBIENT=1.0`. Launch options live in
 [docs/launch-options-4060.md](docs/launch-options-4060.md).
 
 ## What this repo adds
 
 - **A local RTX 4060 renderer integration.** Combined the local compatibility work with the Vice-Tay renderer baseline and added a lower-memory launch profile. The visible scene is the outcome of the combined build. The run did not isolate a single change as its cause.
 - **Memory allocation and streaming.** The RTX 4060 profile limits memory pressure as the world loads. The renderer reuses existing host-side buffer copies when they cover the requested range, refreshes tracked memory where pages changed, and reclaims unused copies as streamed data changes. Reserved descriptor slots also give shaders a safe fallback when the GPU cannot mirror the full console heap. These changes help smaller PCs stay within their RAM and VRAM budgets, and memory-heavy scenes still need more tuning.
+- **Frame-rate options.** `-Fast` (DLSS Performance, idle ray passes left out), `-Graphics low|lowest` (the title's own quality keys), live `VICTORY_AB` switches for passes, and a 4060 default that keeps 498 MB of title buffers in card memory. Details and measured costs: [launch options](docs/launch-options-4060.md).
 - **Pipeline warm-up in the Windows launcher.** The RTX 4060 profile records and warms pipelines used in previous runs. Optional priming prepares those pipelines on the title's own D3D12 device before startup, trading startup time and retained memory for readiness during play.
 - **Shader and descriptor compatibility work.** The local work included bounds checks for smaller descriptor heaps and fixes to DXIL metadata for graphics UAVs and compute derivatives.
 - **Diagnostics that pinpointed the black frame.** Local render-target captures showed world geometry behind a black presented image. Offline D3D12 probes confirmed that specific compute pipelines requested 64-lane waves on the 32-lane GPU. These checks separated shader acceptance, pipeline creation, and what finally reached the screen.
@@ -91,6 +110,7 @@ Set `game_dir` in `victory.toml` to your title directory. See [local test proced
 
 - **[Snatukins](https://github.com/Snatukins)** leads VIctory Render Lab, including the RTX 4060 renderer integration, launcher and pipeline-cache work, and local graphics and performance testing.
 - **Marvisak and the VIctory contributors** built the compatibility layer. **Taynan Piza / TaynanGT and the Vice-Tay contributors** developed the imported renderer baseline. **Maxime Cambou** contributed NVIDIA profile tuning and reduced CPU waits for compatible fills.
+- **Codex** (OpenAI's coding agent) authored 20 commits in this history (`git log --author=Codex`), part of the local RTX 4060 integration and diagnostics work. GitHub's contributor list cannot show it, because those commits carry no email tied to a GitHub account.
 - **Claude** (Anthropic's AI assistant) co-authored the measurement, analysis and documentation work in the mid-tier commits (see their `Co-Authored-By` lines).
 - Original authorship and imported commits are preserved. See the [full upstream contributor credits](docs/credits.md) and [GPL-3.0-or-later license](LICENSE).
 
