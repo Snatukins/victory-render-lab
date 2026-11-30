@@ -1,8 +1,6 @@
 <div align="center">
 
-# VIctory Render Lab
-
-**Bringing Xbox Series rendering to PCs with older CPUs and modest NVIDIA GPUs**
+<img src="docs/progress/banner.svg" alt="VIctory Render Lab: Xbox Series rendering for PCs with older CPUs and modest NVIDIA GPUs" width="840">
 
 ![World visible](https://img.shields.io/badge/world-visible-brightgreen)
 ![Performance experimental](https://img.shields.io/badge/performance-experimental-orange)
