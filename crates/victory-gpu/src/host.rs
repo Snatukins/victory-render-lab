@@ -11582,7 +11582,9 @@ impl Meter {
                 }
             }
             {
+                #[cfg(feature = "diagnostics")]
                 crate::texture::changes::report();
+                #[cfg(feature = "diagnostics")]
                 crate::pipeline::writes::report();
                 let [own, asking, still, all] =
                     [0, 1, 2, 3].map(|i| crate::texture::REFRESH_WAITS[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
