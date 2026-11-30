@@ -62,14 +62,14 @@ param(
     [ValidateRange(1, 2048)][int]$PrimeLimit = 256,
     [ValidateSet('series-x', 'series-s')][string]$Console = 'series-x',
     [switch]$FrameGen,
-    [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr,
-    [ValidateSet('quality', 'balanced', 'performance')][string]$Dlss,
+    [ValidateSet('quality', 'balanced', 'performance', 'ultra')][string]$Fsr,
+    [ValidateSet('quality', 'balanced', 'performance', 'ultra')][string]$Dlss,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Dlss4K,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [ValidateSet('auto', '7900xtx', '4070', '4070tisuper', '4090', '4060', '3060', 'laptop')][string]$Machine = 'auto',
     # -Graphics low: the title's own quality keys (settings.xml) lowered; default restores the original.
-    [ValidateSet('default', 'low')][string]$Graphics = 'default',
+    [ValidateSet('default', 'low', 'lowest')][string]$Graphics = 'default',
     # -Fast: more frames, lower image quality: DLSS Performance, -Graphics low, ray-binning passes left out.
     [switch]$Fast,
     [hashtable]$More = @{}
@@ -363,6 +363,12 @@ if ($Graphics -ne 'default') {
         rtDynamicShadows = 'false'; shadowParticleShadows = 'false'; motionBlur = 'false'
         waterReflectionSSR = 'false'; ssroSampleCount = '1'; grassLod = '0.400000'
         lodScale = '0.800000'; smallCullThreshold = '2.000000'; damageModelsEnabled = 'false'
+    }
+    # `lowest`: `low` plus shorter draw distance, no grass or sharpening, smaller reflections and flares.
+    if ($Graphics -eq 'lowest') {
+        $low.lodScale = '0.500000'; $low.grassLod = '0.000000'; $low.smallCullThreshold = '4.000000'
+        $low.decorationResolutionShift = '2'; $low.sharpenEnabled = 'false'; $low.lensFlaresScreenResDivExponent = '3'
+        $low.waterReflectionResX = '256'; $low.waterReflectionResY = '128'
     }
     $dataRoot = $env:VICTORY_DATA_DIR
     $xml = if ($dataRoot -and (Test-Path -LiteralPath $dataRoot)) {
