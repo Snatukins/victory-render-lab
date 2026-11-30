@@ -1646,6 +1646,27 @@ static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 
 /// Tells the translator that the host's shaders run on AMD RDNA hardware
 /// ([`super::rdna_float`]).
+/// `VICTORY_LEGACY_SHORT=1`: on hosts without RDNA's forms, a legacy multiply (`0 x anything = 0`)
+/// tests one value, the smaller magnitude of its factors, for a zero exponent (one minimum, one
+/// and, one compare, one select beside the product) instead of each factor (two bitcasts, two
+/// ands, two compares, an or and a select). Same results: a subnormal still counts as zero
+/// whether or not the host flushes it in the minimum, `0 x NaN` is +0 (the minimum of a number
+/// and a NaN is the number), a NaN times a non-zero number stays a NaN. Part of the translation
+/// (the shader cache keys on it when on).
+pub fn legacy_short() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LEGACY_SHORT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LEGACY_SHORT").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_LEGACY_SHORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 pub fn set_host_rdna(on: bool) {
     HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -4842,6 +4863,24 @@ impl<'a> Lower<'a> {
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let exp = self.s.m.i32(0x7F80_0000);
         let izero = self.s.m.i32(0);
+        if legacy_short() {
+            // A finite non-zero constant factor: only the other one can be zero.
+            let finite = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+            let asked = match (finite(self, a), finite(self, b)) {
+                (true, true) => return m,
+                (true, false) => b,
+                (false, true) => a,
+                _ => {
+                    let (fa, fb) = (self.unary(6, a), self.unary(6, b));
+                    self.binary(36, fa, fb)
+                }
+            };
+            let bits = self.as_int(asked);
+            let e = self.s.m.bin(c, Bin::And, bits, exp);
+            let z = self.s.m.cmp(c, pred::EQ, e, izero);
+            let zero = self.s.m.f32(0);
+            return self.s.m.select(c, z, zero, m);
+        }
         let is_zero = |l: &mut Self, v: V| {
             let bits = l.as_int(v);
             let e = l.s.m.bin(c, Bin::And, bits, exp);
