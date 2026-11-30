@@ -2624,6 +2624,19 @@ static BUDGET_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::ato
 /// records found changed at the execution that read them, and records checked.
 static BATCH_STALE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Whether the prelude's texture uploads (`VICTORY_PRELUDE_UPLOADS=1`) bring their staging bytes up
+/// to the card's memory on a copy queue first (`VICTORY_TEXTURE_UP_QUEUE=1`; live with `VICTORY_AB`).
+/// Uploads in the drawing lists read the PC's memory over the bus: about 10 % of the GPU's time in
+/// the cell at 105 ms a frame (sampled profile, RTX 4060), during which the card draws nothing.
+fn texture_up_queue() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_TEXTURE_UP_QUEUE") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_UP_QUEUE").is_some_and(|v| v == "1"))
+}
+
 /// Whether a list's indirect-work budget lives in the card's own memory
 /// (`VICTORY_INDIRECT_CARD_BUDGET=0` keeps it in memory the CPU maps, as
 /// before). The clamp charges it with atomics, at least two in a row for
@@ -3474,6 +3487,9 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// The copy lists and buffers the prelude's texture uploads came up through
+    /// ([`texture_up_queue`]), given back when the list is reset (its run is over by then).
+    up_slots: Vec<upq::Slot>,
     uploads: Vec<ID3D12Resource>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
@@ -3599,6 +3615,9 @@ impl Deferred {
     /// native commands have been discarded by `HostList::reset`.
     fn reset_bookkeeping(&mut self, reuse: bool) -> Vec<crate::texback::Back> {
         let texture_backs = std::mem::take(&mut self.texture_backs);
+        for slot in self.up_slots.drain(..) {
+            upq::give_back(slot);
+        }
         let constant_write_version = self.constant_write_version.wrapping_add(1);
         let mut next = Self::default();
         if reuse {
@@ -8898,6 +8917,25 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
+        // The staging bytes go up to the card's memory on the copy queue now, while the drawing
+        // queue still runs earlier work; the drawing queue waits for that, and the uploads below
+        // copy within the card's memory instead of reading the PC's over the bus.
+        let mut up_from: Vec<Option<(ID3D12Resource, u64)>> = vec![None; uploads.len()];
+        if texture_up_queue() && !uploads.is_empty()
+            && let Some(host) = host()
+        {
+            let staged: Vec<_> = uploads.iter().map(|(u, _)| u.staged()).collect();
+            let ranges: Vec<upq::Range<'_>> = staged.iter().map(|&(buffer, at, bytes)| (buffer, at, buffer, bytes)).collect();
+            // SAFETY: live staging buffers, refreshed by `prelude_uploads` before this; the
+            // drawing queue is the one this list goes to.
+            let sent = unsafe {
+                upq::send(host, &host.queue, &ranges, |i, bounce, at| up_from[i] = Some((bounce.clone(), at)))
+            };
+            match sent {
+                Some(slot) => self.deferred().up_slots.push(slot),
+                None => up_from.iter_mut().for_each(|f| *f = None),
+            }
+        }
         self.prelude
             .record(&prelude_pool::IDLE, |(allocator, list)| {
                 // SAFETY: the prelude is not executing and its textures are live.
@@ -8911,7 +8949,9 @@ impl HostList {
                         for (depth, twin, colour) in &syncs {
                             record_twin_copy(list, &depth.texture, twin, *colour);
                         }
-                        for (upload, _) in uploads { upload.record(list); }
+                        for ((upload, _), from) in uploads.iter().zip(&up_from) {
+                            upload.record(list, from.as_ref().map(|(b, at)| (b, *at)));
+                        }
                         if !barriers.is_empty() {
                             list.ResourceBarrier(&barriers);
                         }

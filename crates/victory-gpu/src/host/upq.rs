@@ -41,6 +41,10 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_UP_QUEUE").is_some_and(|v| v == "1"))
 }
 
+/// Where each range starts in our buffer: texture copies read placed footprints from there, which
+/// start on 512 bytes (`D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`).
+const ALIGN: u64 = 512;
+
 /// The most bytes one submission sends this way; more go as before.
 const MOST: u64 = 512 << 20;
 
@@ -139,7 +143,7 @@ pub(super) unsafe fn send(
     ranges: &[Range<'_>],
     mut record: impl FnMut(usize, &ID3D12Resource, u64),
 ) -> Option<Slot> {
-    let total: u64 = ranges.iter().map(|r| r.3.next_multiple_of(256)).sum();
+    let total: u64 = ranges.iter().map(|r| r.3.next_multiple_of(ALIGN)).sum();
     if total == 0 || total > MOST {
         STATS[3].fetch_add(1, Relaxed);
         return None;
@@ -174,7 +178,7 @@ pub(super) unsafe fn send(
             let mut at = 0u64;
             for &(_, offset, cpu, bytes) in ranges {
                 slot.list.CopyBufferRegion(&bounce, at, cpu, offset, bytes);
-                at += bytes.next_multiple_of(256);
+                at += bytes.next_multiple_of(ALIGN);
             }
             slot.list.Close()?;
             q.queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&slot.list)?)]);
@@ -201,7 +205,7 @@ pub(super) unsafe fn send(
     let mut at = 0u64;
     for (i, r) in ranges.iter().enumerate() {
         record(i, &bounce, at);
-        at += r.3.next_multiple_of(256);
+        at += r.3.next_multiple_of(ALIGN);
     }
     STATS[0].fetch_add(1, Relaxed);
     STATS[1].fetch_add(ranges.iter().map(|r| r.3).sum::<u64>(), Relaxed);
