@@ -4302,7 +4302,21 @@ fn fill_is_titles(src: usize, len: usize) -> bool {
     if mode == 0 || len > SMALL {
         return false;
     }
-    !crate::watch::landed_lately(src, len, 600) || mode == 1 && crate::watch::written_since_taken(src, len)
+    let frames = if fill_title_ever() { u64::MAX } else { 600 };
+    !crate::watch::landed_lately(src, len, frames) || mode == 1 && crate::watch::written_since_taken(src, len)
+}
+
+/// With [`fill_is_titles`]: only pages no shader's write ever landed in go on without waiting
+/// (`VICTORY_FILL_TITLE_EVER=1`), not those with none in the last 600 frames. With batched clamps
+/// the 600-frame rule let papers on the cell walls blink while walking: a page a shader writes now
+/// and then was read as it was before the flight.
+fn fill_title_ever() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_FILL_TITLE_EVER") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_TITLE_EVER").is_some_and(|v| v == "1"))
 }
 
 fn fill_title_mode() -> u32 {
