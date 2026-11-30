@@ -409,6 +409,15 @@ fn in_place_alone() -> bool {
     crate::toggled!("VICTORY_PORT_CONSTANTS_ORDER_ALONE")
 }
 
+/// With batches for in-place executions (`VICTORY_PORT_CONSTANTS_ORDER_ALONE=0`): plain and
+/// indexed draws are still clamped alone, only mesh draws and dispatches share batches
+/// (`VICTORY_PORT_CONSTANTS_ORDER_DRAWS_ALONE=0`: those too). The cell has about 3,200 in-place
+/// mesh draws, 320 plain draws and 75 dispatches a frame; with every kind batched, papers on the
+/// cell walls came and went.
+fn in_place_draws_alone() -> bool {
+    crate::toggled!("VICTORY_PORT_CONSTANTS_ORDER_DRAWS_ALONE")
+}
+
 /// Since the last line: indirect executions with arguments in place, those
 /// clamped alone for it, and the 1 MiB ranges they came from (diagnostics).
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -4771,7 +4780,7 @@ impl State {
         // Else a batch that a shader writing buffers was recorded after is
         // not used: a new one is opened here, after it (what
         // `VICTORY_INDIRECT_BATCH=1` does for every batch).
-        let alone = ordered && in_place_alone();
+        let alone = ordered && (in_place_alone() || (matches!(kind, DRAW | INDEXED) && in_place_draws_alone()));
         if ordered {
             if alone || self.batch.as_ref().is_some_and(|b| b.wrote) {
                 self.batch = None;
