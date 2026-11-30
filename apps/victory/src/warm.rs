@@ -508,6 +508,16 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     std::process::exit(0)
 }
 
+/// Access proofs are a separate preparation pass: no PSO warm journal is reset.
+pub(crate) fn buffer_proofs(limit:usize, seconds:u64)->Result<()> {
+    let dir=folder()?;
+    println!("Preparing buffer-write proofs from recorded containers; no GPU pipelines or game launch.");
+    let r=known::prepare_buffer_proofs(&dir,limit,Duration::from_secs(seconds))?;
+    println!("{} containers scanned in {:.2}s: {} cached proofs reused; {} eligible, {} proven, {} read-only UAV bindings, {} conservative fallbacks",r.scanned,r.seconds,r.cached,r.eligible,r.proved,r.read_only_bindings,r.fallback);
+    Ok(())
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -775,13 +785,4 @@ mod tests {
         ).unwrap_err();
         assert_eq!(error.to_string(), "journal unavailable");
     }
-}
-
-/// Access proofs are a separate preparation pass: no PSO warm journal is reset.
-pub(crate) fn buffer_proofs(limit:usize, seconds:u64)->Result<()> {
-    let dir=folder()?;
-    println!("Preparing buffer-write proofs from recorded containers; no GPU pipelines or game launch.");
-    let r=known::prepare_buffer_proofs(&dir,limit,Duration::from_secs(seconds))?;
-    println!("{} containers scanned in {:.2}s: {} cached proofs reused; {} eligible, {} proven, {} read-only UAV bindings, {} conservative fallbacks",r.scanned,r.seconds,r.cached,r.eligible,r.proved,r.read_only_bindings,r.fallback);
-    Ok(())
 }
