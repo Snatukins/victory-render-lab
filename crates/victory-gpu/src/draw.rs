@@ -405,8 +405,8 @@ fn in_place_order() -> bool {
 /// run pop-14). `=0`: in a batch opened after the last shader that may
 /// write buffers; not enough, the palms still came and went (run pop-15).
 fn in_place_alone() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_CONSTANTS_ORDER_ALONE").is_none_or(|v| v != "0"))
+    // A `VICTORY_AB` switch in diagnostics builds, so one run can compare it with the batch.
+    crate::toggled!("VICTORY_PORT_CONSTANTS_ORDER_ALONE")
 }
 
 /// Since the last line: indirect executions with arguments in place, those
