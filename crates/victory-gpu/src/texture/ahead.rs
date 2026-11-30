@@ -83,6 +83,50 @@ static ON_THEIR_WAY: Mutex<Vec<(u64, Arc<Job>)>> = Mutex::new(Vec::new());
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static LANDED: Condvar = Condvar::new();
 static BYTES: AtomicU64 = AtomicU64::new(0);
+/// Why an upload was turned down, by reason ([`Why`]), since the start.
+static WHY: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// Why an upload stays with the list: memory pressure; bytes on their way at the most
+/// ([`most_bytes`]); the texture's kind; a list used it already; it grew or is tiled; something
+/// holds it; not made lately; written by the host or an alias; its staging does not fit.
+#[derive(Clone, Copy)]
+enum Why {
+    Pressure,
+    Full,
+    Flags,
+    Used,
+    Grown,
+    Held,
+    Old,
+    Written,
+    Staging,
+}
+
+/// Whether memory pressure leaves the upload to the list (`VICTORY_UPLOAD_AHEAD_UNGATED=1`: it does
+/// not; live with `VICTORY_AB`). The list then uploads the same bytes with a staging buffer of its
+/// own, on the drawing queue: in the cell 7,315 of 7,655 turned down were for pressure. The bytes
+/// on their way stay bounded ([`most_bytes`]).
+fn ungated() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_UPLOAD_AHEAD_UNGATED") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_AHEAD_UNGATED").is_some_and(|v| v == "1"))
+}
+
+/// Bytes of title memory on their way at most (`VICTORY_UPLOAD_AHEAD_MB`; else 96 MB, 32 MB
+/// with little RAM).
+fn most_bytes() -> u64 {
+    static MB: OnceLock<Option<u64>> = OnceLock::new();
+    let asked = *MB.get_or_init(|| std::env::var("VICTORY_UPLOAD_AHEAD_MB").ok()?.trim().parse::<u64>().ok().filter(|&mb| mb > 0));
+    match asked {
+        Some(mb) => mb << 20,
+        None if crate::residency::limited_host_ram() => 32 << 20,
+        None => MOST,
+    }
+}
+
 /// Since the start: uploads, bytes, microseconds from the asking until the
 /// copy had run, the longest; askings turned down; waits of lists.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
@@ -104,18 +148,28 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
-    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
-    if !crate::residency::allow_staging_growth(0, false)
-        || BYTES.load(Relaxed) >= most
-        || copy.flags() & 0x7 != 0
-        || copy.state.load(Relaxed) != 0
-        || copy.grown.load(Relaxed)
-        || copy.tiled.is_some()
-        || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-        || !crate::pool::fresh(&copy.texture)
-        || super::host_wrote(resource as usize)
-        || crate::resource::alias_of(resource).is_some()
-    {
+    let most = most_bytes();
+    let why = if !ungated() && !crate::residency::allow_staging_growth(0, false) {
+        Some(Why::Pressure)
+    } else if BYTES.load(Relaxed) >= most {
+        Some(Why::Full)
+    } else if copy.flags() & 0x7 != 0 {
+        Some(Why::Flags)
+    } else if copy.state.load(Relaxed) != 0 {
+        Some(Why::Used)
+    } else if copy.grown.load(Relaxed) || copy.tiled.is_some() {
+        Some(Why::Grown)
+    } else if copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        Some(Why::Held)
+    } else if !crate::pool::fresh(&copy.texture) {
+        Some(Why::Old)
+    } else if super::host_wrote(resource as usize) || crate::resource::alias_of(resource).is_some() {
+        Some(Why::Written)
+    } else {
+        None
+    };
+    if let Some(why) = why {
+        WHY[why as usize].fetch_add(1, Relaxed);
         return turned_down();
     }
     if copy.ahead.compare_exchange(NONE, PENDING, Relaxed, Relaxed).is_err() {
@@ -128,6 +182,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
     }) else {
         copy.ahead.store(LISTED, Relaxed);
+        WHY[Why::Staging as usize].fetch_add(1, Relaxed);
         return turned_down();
     };
     if super::no_wait() && super::fill_unlocked() {
@@ -325,11 +380,17 @@ fn finish(jobs: Vec<Arc<Job>>) {
         let most = STATS[3].fetch_max(us, Relaxed).max(us);
         if n == 1 || n.is_multiple_of(5000) {
             tracing::info!(
-                "textures uploaded ahead of the lists (VICTORY_UPLOAD_AHEAD=1), since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down, {} waited for by lists",
+                "textures uploaded ahead of the lists (VICTORY_UPLOAD_AHEAD=1), since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down ({}), {} waited for by lists",
                 bytes >> 20,
                 all as f64 / n as f64 / 1e3,
                 most as f64 / 1e3,
                 STATS[4].load(Relaxed),
+                ["pressure", "full", "kind", "used", "grown", "held", "old", "written", "staging"]
+                    .iter()
+                    .zip(&WHY)
+                    .map(|(name, n)| format!("{name} {}", n.load(Relaxed)))
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 STATS[5].load(Relaxed)
             );
         }

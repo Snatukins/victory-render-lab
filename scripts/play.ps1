@@ -276,7 +276,9 @@ if ($Machine -eq '4060') {
         # wrote that page in the last 600 frames. RTX 4060, standing and walking, A/B in one run:
         # 5-10 % lower frame time in 9 of 9 comparable pairs (docs/fill-title-confirm-2026-11-29.md).
         # Risk: a constant a shader writes later is read as it was. Off: -More @{VICTORY_FILL_TITLE='0'}.
-        $settings.VICTORY_FILL_TITLE = '2'
+        # Off since November 30: with the batched clamps below its race shows (papers on the cell walls blink
+        # while walking, 3.9-4.7 against 0.7-1.1 pixels a frame); -Fast turns it back on.
+        $settings.VICTORY_FILL_TITLE = '0'
         # Stand-in for the ray-traced indirect light: 1.0 lights characters more than 0.8 at no frame cost
         # (docs/ambient-1-0-2026-11-29.md, docs/ambient-corridor-2026-11-29.md). Off: -More @{VICTORY_AMBIENT='0.8'}.
         $settings.VICTORY_AMBIENT = '1.0'
@@ -285,6 +287,16 @@ if ($Machine -eq '4060') {
         # (RTX 4060, DLSS Balanced; 45 copies, 498 MB; card 4.7 of 7.2 GB; RAM at steady state the same).
         # Off: -More @{VICTORY_CARD_BUFFERS_MIN_KB='16384'; VICTORY_CARD_BUFFERS_MB='256'}.
         $settings.VICTORY_CARD_BUFFERS_MIN_KB = '4096'; $settings.VICTORY_CARD_BUFFERS_MB = '768'
+        # In-place indirect arguments clamped in batches, with one full wait (no clamp pass) before each
+        # such execution: 154 -> 141 ms in matched A/B phases standing in the cell (3,867 such executions a
+        # frame). Without the wait (105 ms) papers on the cell walls blink while walking: the batched draws
+        # miss the wait each clamp of its own had (docs/batched-clamps-2026-11-30.md). Blinking counted from
+        # the recording while walking: 0.2 pixels a frame, as with a clamp per execution.
+        # Off: -More @{VICTORY_PORT_CONSTANTS_ORDER_ALONE='1'}.
+        $settings.VICTORY_PORT_CONSTANTS_ORDER_ALONE = '0'
+        # No wait before each: what blinked without it was VICTORY_FILL_TITLE=2 (off above). Matched phases standing:
+        # FILL_TITLE 0 without the wait 119-125 ms, FILL_TITLE 2 with it 144-146 ms.
+        $settings.VICTORY_PORT_CONSTANTS_BATCH_WAIT = '0'
     }
     if (-not $PSBoundParameters.ContainsKey('Console')) { $Console = 'series-s' }
     if (-not $PSBoundParameters.ContainsKey('WarmPipelines')) { $WarmPipelines = $true }
@@ -331,6 +343,9 @@ if ($Fast) {
     # The other ray passes that find nothing without BVH (docs/gpu-pass-switches-2026-11-29.md): about -6 %.
     # VICTORY_SKIP_SHADOW_MASK stays off: -7 % but the GPU reset once in three phases with it on.
     $settings.VICTORY_SKIP_IDLE_RT = '1'
+    # Small fills that do not wait for flights (VICTORY_FILL_TITLE=2): 119-125 -> 105-111 ms standing in the
+    # cell (matched phases), but papers on the walls blink now and then while walking.
+    if ($Machine -eq '4060' -and -not $Safe) { $settings.VICTORY_FILL_TITLE = '2' }
     if (-not $PSBoundParameters.ContainsKey('Graphics')) { $Graphics = 'low' }
 }
 if ($Fsr -or $Dlss) { $settings.Remove('VICTORY_UPSCALER') }

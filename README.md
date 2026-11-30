@@ -26,7 +26,7 @@ This branch matters because a renderer that works on high-end hardware is only t
 | Check | Progress | Evidence |
 | :--- | :--- | :--- |
 | **Opening milestones** | ![Opening milestones, 80%](docs/progress/opening.svg) | Boot, title cards, a visible character and a lit scene observed in every recorded run. Repeatable completion at the performance target is open. |
-| **World speed** | ![World speed, 21.1% of target](docs/progress/world-speed.svg) | Standing in the cell: **157.7 ms median = 6.3 FPS** against a **30 FPS** target (6.34 / 30 = 21.1 %). The first build on this PC reached 1.1 FPS (3.7 %). |
+| **World speed** | ![World speed, 26.9% of target](docs/progress/world-speed.svg) | Standing in the cell: **about 124 ms median = 8.1 FPS** against a **30 FPS** target (8.06 / 30 = 26.9 %). The first build on this PC reached 1.1 FPS (3.7 %). |
 | **Full story and feature coverage** | ![Unmeasured](https://img.shields.io/badge/coverage-unmeasured-lightgrey) | No mission-by-mission or feature-by-feature audit has been done. |
 | **Shader coverage** | ![Unmeasured](https://img.shields.io/badge/coverage-unmeasured-lightgrey) | The integrated revision still needs a fresh shader census. |
 
@@ -42,6 +42,7 @@ the mean of matched A/B phases inside one run (same scene, settings and draw cou
 | Shadow-mask pass also left out (same run) | 197.1 ms | 5.07 | -13.9 % with the row above | **not shipped**: the GPU reset once |
 | DLSS Performance instead of Balanced | -9 % | n/a | -9 % | opt-in, costs sharpness |
 | Title buffers from 4 MB in card memory, 768 MB pool (same-day control with the 16 MB / 256 MB policy: 229.4 ms, 4.36 FPS) | 157.7 ms | 6.34 | **-31 %** | default on the 4060 profile; one run per side, GPU time 158 to 91 ms |
+| In-place argument clamps in batches instead of one pass per draw, `VICTORY_FILL_TITLE` off (matched phases: a clamp per draw 152-156 ms) | about 124 ms | 8.1 | **-21 %** | default on the 4060 profile; `-Fast` adds `FILL_TITLE` back: about 107 ms, 9.3 FPS, but papers on the walls blink |
 
 Frame generation is off in every run, so these are rendered frames. **Why it is slow, and what the biggest
 fix was.** The console has one pool of fast memory; a PC with 8 GB of card memory and 16 GB of system RAM has two,
@@ -61,8 +62,10 @@ Later the same day ([write-up](docs/gpu-pass-switches-2026-11-29.md)): removing 
 4-5 % (and resets the GPU), nine lowered game quality keys about 5.5 %, moving the 174 MB title heap off the
 system-memory path made frames 10-20 % worse, and leaving out the ray passes that find nothing without BVH is worth
 about 6-7 % (opt-in `-Fast`). The shadow-mask pass is worth about 7 % but is not safe to leave out (one GPU reset).
-The largest gain so far ([write-up](docs/card-buffers-2026-11-30.md)): placing title buffers of 4 MB and up in card
-memory, 229.4 to 157.7 ms. Lowest settings with no 4K interface plane, a bigger pool alone, and turning the panel and
+The largest gains so far: placing title buffers of 4 MB and up in card memory, 229.4 to 157.7 ms
+([write-up](docs/card-buffers-2026-11-30.md)), and clamping the title's 3,867 in-place indirect arguments a frame in
+batches instead of one pass with a full wait each, a further -21 % ([write-up](docs/batched-clamps-2026-11-30.md),
+which also has the flicker count from recordings and the per-record check used to find why a faster mode blinked). Lowest settings with no 4K interface plane, a bigger pool alone, and turning the panel and
 crash tracing off were within the 5 % run-to-run noise. DLSS Ultra Performance exists (`-Dlss ultra`) but is too soft
 to use.
 Still open: the glowing white/violet eyes in close-ups (intermittent, [capture](docs/midtier-track5-capture-2026-11-29.md)),

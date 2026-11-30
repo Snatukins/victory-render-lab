@@ -401,6 +401,14 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+    /// Whether a render target of it blends (reads what is there): decals and the like.
+    pub(crate) blends: bool,
+}
+
+/// Whether any render target of `g` blends.
+fn blends(g: &GraphicsState) -> bool {
+    let n = (g.targets.NumRenderTargets as usize).clamp(1, 8);
+    g.blend.RenderTarget[..n].iter().any(|t| t.BlendEnable.as_bool() || t.LogicOpEnable.as_bool())
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -651,6 +659,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                blends: false,
             });
         }
         let Some(g) = g else {
@@ -709,6 +718,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                blends: blends(g),
             });
         }
 
@@ -829,6 +839,7 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            blends: blends(g),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

@@ -405,8 +405,51 @@ fn in_place_order() -> bool {
 /// run pop-14). `=0`: in a batch opened after the last shader that may
 /// write buffers; not enough, the palms still came and went (run pop-15).
 fn in_place_alone() -> bool {
+    // A `VICTORY_AB` switch in diagnostics builds, so one run can compare it with the batch.
+    crate::toggled!("VICTORY_PORT_CONSTANTS_ORDER_ALONE")
+}
+
+/// With batches for in-place executions (`VICTORY_PORT_CONSTANTS_ORDER_ALONE=0`): plain and
+/// indexed draws are still clamped alone, only mesh draws and dispatches share batches
+/// (`VICTORY_PORT_CONSTANTS_ORDER_DRAWS_ALONE=0`: those too). The cell has about 3,200 in-place
+/// mesh draws, 320 plain draws and 75 dispatches a frame; with every kind batched, papers on the
+/// cell walls came and went.
+fn in_place_draws_alone() -> bool {
+    crate::toggled!("VICTORY_PORT_CONSTANTS_ORDER_DRAWS_ALONE")
+}
+
+/// With batches for in-place executions: a full wait (one UAV barrier, no clamp pass) right
+/// before each such execution, as its own clamp had (`VICTORY_PORT_CONSTANTS_BATCH_WAIT=0`: none).
+/// Without it, batched draws read what earlier draws had not finished writing: papers on the cell
+/// walls came and went while walking (counted from the recording), with the records themselves
+/// unchanged (`VICTORY_BATCH_VERIFY`: 0 of about 3,900 a frame).
+fn batch_wait() -> bool {
+    crate::toggled!("VICTORY_PORT_CONSTANTS_BATCH_WAIT")
+}
+
+/// With [`batch_wait`]: only after a draw or dispatch that can store to buffers since the last
+/// full wait (`VICTORY_PORT_CONSTANTS_BATCH_WAIT_DIRTY=0`: before every one).
+fn batch_wait_dirty() -> bool {
+    crate::toggled!("VICTORY_PORT_CONSTANTS_BATCH_WAIT_DIRTY")
+}
+
+/// With [`batch_wait`]: a wait only before batched in-place executions whose pipeline blends
+/// (`VICTORY_PORT_CONSTANTS_BATCH_WAIT_BLEND=1`; off unless asked): a blending draw reads its
+/// targets, where the one before it may still be writing (the papers on the cell walls).
+fn batch_wait_blend() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PORT_CONSTANTS_BATCH_WAIT_BLEND") {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_CONSTANTS_ORDER_ALONE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_CONSTANTS_BATCH_WAIT_BLEND").is_some_and(|v| v == "1"))
+}
+
+/// With [`batch_wait`]: no wait between batched in-place executions that follow one another
+/// with nothing else recorded between them (and write nothing themselves); one before the first
+/// of such a run (`VICTORY_PORT_CONSTANTS_BATCH_WAIT_RUNS=0`: as [`batch_wait_dirty`] says).
+fn batch_wait_runs() -> bool {
+    crate::toggled!("VICTORY_PORT_CONSTANTS_BATCH_WAIT_RUNS")
 }
 
 /// Since the last line: indirect executions with arguments in place, those
@@ -594,6 +637,12 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// Whether a draw or dispatch whose shaders can store to buffers was recorded since the last
+    /// full wait (the title's barrier, or one of ours): [`batch_wait`].
+    dirty: bool,
+    /// Whether anything but a batched in-place execution was recorded since the last full wait
+    /// ([`batch_wait_runs`]).
+    other: bool,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -4577,6 +4626,8 @@ impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
+        self.dirty = true;
+        self.other = true;
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
@@ -4604,8 +4655,13 @@ impl State {
                 &pipeline.name,
             );
         }
+        self.other = true;
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
+            self.dirty = true;
+        }
+        if p.is_some_and(|p| p.stages.iter().any(|stage| stage.translated().image_writes)) {
+            self.dirty = true;
         }
         if let Some(p) = p
             && p.stages.iter().any(|s| s.shader.probe.is_some())
@@ -4618,10 +4674,13 @@ impl State {
     pub(crate) fn copied(&mut self) {
         self.window = None;
         self.batch = None;
+        self.other = true;
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
+        self.dirty = false;
+        self.other = false;
         if self.batch.as_ref().is_some_and(|b| b.wrote) {
             self.batch = None;
         }
@@ -4655,6 +4714,8 @@ impl State {
         }
         self.batch = None;
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
+        self.dirty = false;
+        self.other = false;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
@@ -4771,7 +4832,7 @@ impl State {
         // Else a batch that a shader writing buffers was recorded after is
         // not used: a new one is opened here, after it (what
         // `VICTORY_INDIRECT_BATCH=1` does for every batch).
-        let alone = ordered && in_place_alone();
+        let alone = ordered && (in_place_alone() || (matches!(kind, DRAW | INDEXED) && in_place_draws_alone()));
         if ordered {
             if alone || self.batch.as_ref().is_some_and(|b| b.wrote) {
                 self.batch = None;
@@ -4785,8 +4846,29 @@ impl State {
         } else {
             None
         };
-        if batch.is_some() {
+        let batched_in_place = ordered && batch.is_some();
+        if let Some((scratch, place)) = &batch {
             self.window = None;
+            // The full wait a clamp of its own had (`batch_wait`): what earlier draws wrote is
+            // there for this one.
+            let needed = if batch_wait_blend() {
+                p.blends
+            } else if batch_wait_runs() {
+                self.other
+            } else {
+                !batch_wait_dirty() || self.dirty
+            };
+            if ordered && batch_wait() && needed {
+                crate::indirect::full_wait(list);
+                self.dirty = false;
+                self.other = false;
+            }
+            // Diagnostics: is the record the batch clamped still the one there now?
+            if ordered && crate::indirect::batch_verify() {
+                crate::indirect::verify_batched(list, &args.buffer, args.offset(arguments), kind, scratch, *place);
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
         }
         // A window of records clamped in one pass (`windows`): for single
         // records without a count buffer, drawn by shaders that store to no
@@ -4912,6 +4994,7 @@ impl State {
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
+        let was_other = self.other;
         if kind == DISPATCH {
             self.buffers_written();
         } else {
@@ -4921,6 +5004,10 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 "ExecuteIndirect",
             );
+        }
+        // A run of batched in-place executions that write nothing needs no wait between them.
+        if batched_in_place && !p.stages.iter().any(|s| s.translated().stores || s.translated().image_writes) {
+            self.other = was_other;
         }
         // The scratch buffer stays readable as arguments: the next draw of
         // the window reads it with no barrier, and the next clamp moves it
