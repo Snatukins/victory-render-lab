@@ -1501,7 +1501,13 @@ fn create() -> windows::core::Result<Host> {
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             let amd = crate::indirect::amd(&device);
-            victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+            // `VICTORY_HOST_RDNA=1`: the console's float instructions in the short forms written for
+            // RDNA on any card (`VICTORY_RDNA_FLOAT`), as `victory translate` already allows. On the
+            // RTX 4060 a legacy multiply (7-15 % of the hot programs' instructions) is about nine
+            // operations in the portable form and two to five in this one; they differ only for a
+            // subnormal factor against an infinity, and in the sign of some zeros.
+            let rdna = amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64;
+            victory_shader::emit::set_host_rdna(std::env::var_os("VICTORY_HOST_RDNA").map_or(rdna, |v| v == "1"));
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
