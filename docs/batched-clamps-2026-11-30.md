@@ -73,3 +73,13 @@ it 144-146 ms, FILL_TITLE 0 with it 153-164 ms. The 4060 profile is now FILL_TIT
 - Prelude texture uploads through the copy queue (`VICTORY_TEXTURE_UP_QUEUE`): 123 ms either way. Kept, off.
 - Copy-queue first uploads not turned down for memory pressure (`VICTORY_UPLOAD_AHEAD_UNGATED`): 123 ms either
   way at steady state; start lag not measured. Kept, off.
+
+## Translator: a shorter legacy multiply (`VICTORY_LEGACY_SHORT`, now the 4060 default)
+
+The portable legacy multiply tested both factors' exponents; the new form tests the smaller magnitude of the
+two (minimum, and, compare, select), with the same results (unit tests: subnormals count as zero, `0 x NaN` is
++0). Standing in the cell at 4,300-4,500 draws, one run each in one session: 123.6 ms without, 117.1 ms with
+(about -5 %); RDNA's own legacy form alone (`VICTORY_HOST_RDNA=1 VICTORY_RDNA_FLOAT=2`) 118.3 ms in a run of its
+own. Recording: the same picture, blinking 2.5 against 1.3 pixels a frame (both in the usual range).
+All four RDNA forms together crashed the game twice; the legacy form alone did not, so the crash is in min/max,
+med3 or fract.

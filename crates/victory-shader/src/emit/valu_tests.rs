@@ -2698,8 +2698,20 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
 
 #[test]
 fn v_mul_legacy_f32_treats_denormals_as_zero() {
+    legacy_mul_cases(false);
+}
+
+/// `VICTORY_LEGACY_SHORT=1` (one test of the smaller magnitude) gives the same products.
+#[test]
+fn short_legacy_multiply_gives_the_same_products() {
+    legacy_mul_cases(true);
+}
+
+fn legacy_mul_cases(short: bool) {
     // v_mul_legacy_f32 v0, v1, v2 (VOP2 opcode 0x007 in its VOP3 encoding)
+    lower::TEST_LEGACY_SHORT.set(Some(short));
     let shader = build_valu_cs(&vop3(0x107, 0, vgpr(1), vgpr(2), vgpr(0)));
+    lower::TEST_LEGACY_SHORT.set(None);
     let f = f32::to_bits;
     let (denorm, neg_denorm, min_normal) = (0x0000_0001u32, 0x8040_0000u32, 0x0080_0000u32);
 

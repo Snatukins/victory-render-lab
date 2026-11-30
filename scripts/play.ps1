@@ -297,6 +297,10 @@ if ($Machine -eq '4060') {
         # No wait before each: what blinked without it was VICTORY_FILL_TITLE=2 (off above). Matched phases standing:
         # FILL_TITLE 0 without the wait 119-125 ms, FILL_TITLE 2 with it 144-146 ms.
         $settings.VICTORY_PORT_CONSTANTS_BATCH_WAIT = '0'
+        # The console's legacy multiplies (7-15 % of the hot programs' instructions) in about half the DXIL
+        # operations, same results: 123.6 -> 117.1 ms standing in the cell at 4,300-4,500 draws (RTX 4060, one run
+        # each, same session). The first launch after it translates the shaders again (several minutes).
+        $settings.VICTORY_LEGACY_SHORT = '1'
     }
     if (-not $PSBoundParameters.ContainsKey('Console')) { $Console = 'series-s' }
     if (-not $PSBoundParameters.ContainsKey('WarmPipelines')) { $WarmPipelines = $true }
