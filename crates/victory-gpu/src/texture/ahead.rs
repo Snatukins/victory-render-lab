@@ -102,6 +102,19 @@ enum Why {
     Staging,
 }
 
+/// Whether memory pressure leaves the upload to the list (`VICTORY_UPLOAD_AHEAD_UNGATED=1`: it does
+/// not; live with `VICTORY_AB`). The list then uploads the same bytes with a staging buffer of its
+/// own, on the drawing queue: in the cell 7,315 of 7,655 turned down were for pressure. The bytes
+/// on their way stay bounded ([`most_bytes`]).
+fn ungated() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_UPLOAD_AHEAD_UNGATED") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_AHEAD_UNGATED").is_some_and(|v| v == "1"))
+}
+
 /// Bytes of title memory on their way at most (`VICTORY_UPLOAD_AHEAD_MB`; else 96 MB, 32 MB
 /// with little RAM).
 fn most_bytes() -> u64 {
@@ -136,7 +149,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
     let most = most_bytes();
-    let why = if !crate::residency::allow_staging_growth(0, false) {
+    let why = if !ungated() && !crate::residency::allow_staging_growth(0, false) {
         Some(Why::Pressure)
     } else if BYTES.load(Relaxed) >= most {
         Some(Why::Full)
