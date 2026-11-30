@@ -61,6 +61,10 @@ Later the same day ([write-up](docs/gpu-pass-switches-2026-11-29.md)): removing 
 4-5 % (and resets the GPU), nine lowered game quality keys about 5.5 %, moving the 174 MB title heap off the
 system-memory path made frames 10-20 % worse, and leaving out the ray passes that find nothing without BVH is worth
 about 6-7 % (opt-in `-Fast`). The shadow-mask pass is worth about 7 % but is not safe to leave out (one GPU reset).
+The largest gain so far ([write-up](docs/card-buffers-2026-11-30.md)): placing title buffers of 4 MB and up in card
+memory, 229.4 to 157.7 ms. Lowest settings with no 4K interface plane, a bigger pool alone, and turning the panel and
+crash tracing off were within the 5 % run-to-run noise. DLSS Ultra Performance exists (`-Dlss ultra`) but is too soft
+to use.
 Still open: the glowing white/violet eyes in close-ups (intermittent, [capture](docs/midtier-track5-capture-2026-11-29.md)),
 dark characters from the missing ray-traced light ([ambient 1.0](docs/ambient-1-0-2026-11-29.md)), flat textures at scene starts.
 
@@ -72,6 +76,7 @@ DLSS Balanced, frame generation off, `VICTORY_AMBIENT=1.0`. Launch options live 
 
 - **A local RTX 4060 renderer integration.** Combined the local compatibility work with the Vice-Tay renderer baseline and added a lower-memory launch profile. The visible scene is the outcome of the combined build. The run did not isolate a single change as its cause.
 - **Memory allocation and streaming.** The RTX 4060 profile limits memory pressure as the world loads. The renderer reuses existing host-side buffer copies when they cover the requested range, refreshes tracked memory where pages changed, and reclaims unused copies as streamed data changes. Reserved descriptor slots also give shaders a safe fallback when the GPU cannot mirror the full console heap. These changes help smaller PCs stay within their RAM and VRAM budgets, and memory-heavy scenes still need more tuning.
+- **Frame-rate options.** `-Fast` (DLSS Performance, idle ray passes left out), `-Graphics low|lowest` (the title's own quality keys), live `VICTORY_AB` switches for passes, and a 4060 default that keeps 498 MB of title buffers in card memory. Details and measured costs: [launch options](docs/launch-options-4060.md).
 - **Pipeline warm-up in the Windows launcher.** The RTX 4060 profile records and warms pipelines used in previous runs. Optional priming prepares those pipelines on the title's own D3D12 device before startup, trading startup time and retained memory for readiness during play.
 - **Shader and descriptor compatibility work.** The local work included bounds checks for smaller descriptor heaps and fixes to DXIL metadata for graphics UAVs and compute derivatives.
 - **Diagnostics that pinpointed the black frame.** Local render-target captures showed world geometry behind a black presented image. Offline D3D12 probes confirmed that specific compute pipelines requested 64-lane waves on the 32-lane GPU. These checks separated shader acceptance, pipeline creation, and what finally reached the screen.

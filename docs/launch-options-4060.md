@@ -34,3 +34,20 @@ texture sweeps of the same descriptor heap. Required material bakes continue
 to run and unserved textures stay queued. This CPU scheduling experiment is
 opt-in pending matching scene measurements; it does not raise texture detail
 or disable memory residency checks.
+
+## Frame-rate options (November 30, 2026)
+
+Measured standing in the cell on the RTX 4060 (8 GB, Ryzen 5 5600, 16 GB RAM, Series S profile, 1080p). Write-up and
+numbers: [card-buffers-2026-11-30.md](card-buffers-2026-11-30.md) and
+[gpu-pass-switches-2026-11-29.md](gpu-pass-switches-2026-11-29.md).
+
+| Option | What it does | Measured | Cost |
+| --- | --- | --- | --- |
+| default 4060 profile: `VICTORY_CARD_BUFFERS_MIN_KB=4096`, `VICTORY_CARD_BUFFERS_MB=768` | title buffers of 4 MB and up get a copy in card memory instead of being read over PCIe | 229.4 to 157.7 ms (4.36 to 6.34 FPS), GPU 158 to 91 ms | about 370 MB more card memory; `-Safe` keeps `16384` / `256` |
+| `-Fast` | DLSS Performance, ray-binning and idle ray passes left out, `-Graphics low` | about 4.4 to 5.0 FPS before the buffer change | softer picture, less shadow detail |
+| `-Graphics low` / `lowest` | writes the title's own quality keys into `settings.xml` (original kept as `settings.xml.bak`); `lowest` also shortens draw distance, drops grass and sharpening, shrinks reflections and flares | `low`: about -5.5 %; `lowest` with no 4K interface plane: within noise of baseline | lower detail |
+| `-Dlss ultra` (`VICTORY_DLSS=ultra`) | DLSS Ultra Performance, a third of the output each way (640x360 at 1080p) | not benchmarked: dropped, the picture is too soft | very soft |
+| `VICTORY_UI_PLANE=0` | draws the interface at 1080p instead of 3840x2160 | within noise (one run) | none seen |
+| `VICTORY_PANEL=0`, `VICTORY_D3D12_DRED=0` | performance panel and device-removed data off | 231.1 against 229.4 ms: no gain | n/a |
+
+Run-to-run noise between launches is about 5 %, so a gain under that needs matched A/B phases (`VICTORY_AB`).
