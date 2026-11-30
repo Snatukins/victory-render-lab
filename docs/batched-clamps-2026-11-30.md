@@ -63,3 +63,13 @@ later is read as it was"); the waits of the slow modes kept the card behind enou
 matched phases: FILL_TITLE 0 without the wait 119-125 ms, FILL_TITLE 2 without it 105-111 ms, FILL_TITLE 2 with
 it 144-146 ms, FILL_TITLE 0 with it 153-164 ms. The 4060 profile is now FILL_TITLE 0 without the wait (about
 -15 % against the evening's default, no blinking); `-Fast` turns FILL_TITLE 2 back on (about 110 ms, blinks).
+
+## Three more switches, one run (static, matched phases)
+
+`VICTORY_PRELUDE_UPLOADS=1`, `VICTORY_AB=20,VICTORY_TEXTURE_UP_QUEUE,VICTORY_SHADOW_MASK_HALF,VICTORY_UPLOAD_AHEAD_UNGATED`:
+
+- Shadow masks every other frame: 123 -> 115 ms, but the lighting flashes (change per frame 3.7-4.2 against
+  0.7-1.3; seen in the game too). The masks are not kept from the frame before. Removed.
+- Prelude texture uploads through the copy queue (`VICTORY_TEXTURE_UP_QUEUE`): 123 ms either way. Kept, off.
+- Copy-queue first uploads not turned down for memory pressure (`VICTORY_UPLOAD_AHEAD_UNGATED`): 123 ms either
+  way at steady state; start lag not measured. Kept, off.
