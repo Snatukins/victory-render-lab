@@ -30,7 +30,13 @@ pub(crate) const SOURCES: usize = 4;
 pub(crate) const TIMES: u32 = 31;
 
 pub(crate) const SOURCE: &str = r#"
+#ifdef VERIFY
+#define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), UAV(u0), UAV(u1), UAV(u2)"
+// Diagnostics (`VICTORY_BATCH_VERIFY=1`): a hash of each raw record as the pass read it, by place.
+RWByteAddressBuffer verify : register(u2);
+#else
 #define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), UAV(u0), UAV(u1)"
+#endif
 ByteAddressBuffer src0 : register(t0);
 ByteAddressBuffer src1 : register(t1);
 ByteAddressBuffer src2 : register(t2);
@@ -76,6 +82,13 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         for (uint w = 0; w < words; w++) {
             record[w] = load(job.x & 3, job.y + w * 4);
         }
+#ifdef VERIFY
+        uint h = 2166136261u;
+        for (uint v = 0; v < words; v++) {
+            h = (h ^ record[v]) * 16777619u;
+        }
+        verify.Store((job.z / 32u) * 4u, h);
+#endif
         if (kind <= 1) {
             if (record[0] >= 1u << 23) {
                 record[0] = 0;
@@ -268,6 +281,7 @@ pub(super) fn record(
     budget: u64,
     sources: [u64; SOURCES],
     jobs: u64,
+    verify: Option<u64>,
 ) {
     let after = transition(
         dst,
@@ -289,6 +303,9 @@ pub(super) fn record(
         l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
+        if let Some(verify) = verify {
+            l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 3, verify);
+        }
         l.Dispatch(JOBS.div_ceil(64), 1, 1);
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.

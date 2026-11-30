@@ -629,7 +629,8 @@ fn batch_clamp() -> Option<&'static Clamp> {
     static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
     CLAMP
         .get_or_init(|| {
-            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, batch::SOURCE));
+            let source = if batch_verify() { format!("#define VERIFY 1\n{}", batch::SOURCE) } else { batch::SOURCE.to_owned() };
+            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, &source));
             match made {
                 Ok(c) => Some(c),
                 Err(e) => {
@@ -675,10 +676,106 @@ pub(crate) fn open_batch(
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
+    let verify = if batch_verify() { verify_buffer(&dst) } else { None };
+    batch::record(c, &list.list, (&dst, before), budget, sources, jobs, verify);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
+}
+
+/// Diagnostics: whether batched records are checked against their source at
+/// the execution that reads them (`VICTORY_BATCH_VERIFY=1`, diagnostics
+/// builds). The pass keeps a hash of each raw record it read; right before
+/// an execution reads its batched record, one thread hashes the source again
+/// and counts a mismatch: a record that changed after its batch was clamped,
+/// which the execution then draws stale. Costs a full wait per execution.
+pub(crate) fn batch_verify() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_BATCH_VERIFY").is_some_and(|v| v == "1"))
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    false
+}
+
+/// The hashes' buffer of the batches' scratch buffer `dst` (one word per
+/// place), made on first use and kept.
+fn verify_buffer(dst: &ID3D12Resource) -> Option<u64> {
+    static MADE: std::sync::Mutex<Vec<(usize, ID3D12Resource)>> = std::sync::Mutex::new(Vec::new());
+    let key = windows::core::Interface::as_raw(dst) as usize;
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, b)) = made.iter().find(|(k, _)| *k == key) {
+        // SAFETY: a live buffer.
+        return Some(unsafe { b.GetGPUVirtualAddress() });
+    }
+    // SAFETY: a live buffer.
+    let words = unsafe { dst.GetDesc() }.Width / u64::from(batch::SLOT);
+    let buffer = host()?.uav_buffer(words * 4)?;
+    crate::host::name(&buffer, || "indirect batch verify".to_owned());
+    // SAFETY: a live buffer.
+    let at = unsafe { buffer.GetGPUVirtualAddress() };
+    made.push((key, buffer));
+    Some(at)
+}
+
+const VERIFY_SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=3, b0), SRV(t0), UAV(u0), UAV(u1)"
+cbuffer Check : register(b0) {
+    uint offset;
+    uint words;
+    uint slot;
+};
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer verify : register(u0);
+RWByteAddressBuffer budget : register(u1);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    uint h = 2166136261u;
+    for (uint v = 0; v < words; v++) {
+        h = (h ^ src.Load(offset + v * 4)) * 16777619u;
+    }
+    uint was;
+    budget.InterlockedAdd(24, 1, was);
+    if (h != verify.Load(slot * 4)) {
+        budget.InterlockedAdd(20, 1, was);
+    }
+}
+"#;
+
+/// Diagnostics ([`batch_verify`]): records the check of the batched record
+/// at `place` of the scratch buffer `dst` against the record of `kind` at
+/// `offset` of `src`, right before the execution that reads it. Replaces
+/// the list's compute root signature and pipeline.
+pub(crate) fn verify_batched(list: &HostList, src: &ID3D12Resource, offset: u64, kind: u32, dst: &ID3D12Resource, place: u64) {
+    static CHECK: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    let Some(c) = CHECK.get_or_init(|| host().and_then(|h| make_from(&h.device, VERIFY_SOURCE).ok())).as_ref() else {
+        return;
+    };
+    let (Some(verify), Some(budget), Some(words), Ok(offset)) =
+        (verify_buffer(dst), list.budget(), batch::words(kind), u32::try_from(offset))
+    else {
+        return;
+    };
+    let constants = [offset, words, (place / u64::from(batch::SLOT)) as u32];
+    // SAFETY: an open list; our root signature and pipeline; live buffers.
+    unsafe {
+        list.list.ResourceBarrier(&[uav_barrier()]);
+        list.list.SetComputeRootSignature(&c.root);
+        list.list.SetPipelineState(&c.pso);
+        list.list.SetComputeRoot32BitConstants(0, 3, constants.as_ptr().cast(), 0);
+        list.list.SetComputeRootShaderResourceView(1, src.GetGPUVirtualAddress());
+        list.list.SetComputeRootUnorderedAccessView(2, verify);
+        list.list.SetComputeRootUnorderedAccessView(3, budget);
+        list.list.Dispatch(1, 1, 1);
+    }
+}
+
+/// One full wait (a UAV barrier on everything) in `list`.
+pub(crate) fn full_wait(list: &HostList) {
+    // SAFETY: an open list.
+    unsafe { list.list.ResourceBarrier(&[uav_barrier()]) };
 }
 
 /// The batched clamp's root signature and pipeline on `device`, for the
