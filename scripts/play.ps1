@@ -280,6 +280,11 @@ if ($Machine -eq '4060') {
         # Stand-in for the ray-traced indirect light: 1.0 lights characters more than 0.8 at no frame cost
         # (docs/ambient-1-0-2026-11-29.md, docs/ambient-corridor-2026-11-29.md). Off: -More @{VICTORY_AMBIENT='0.8'}.
         $settings.VICTORY_AMBIENT = '1.0'
+        # Title buffers from 4 MB up get a copy in the card's own memory (768 MB at most) instead of
+        # being read over PCIe: 229.4 -> 157.7 ms median standing in the cell, GPU 158 -> 91 ms
+        # (RTX 4060, DLSS Balanced; 45 copies, 498 MB; card 4.7 of 7.2 GB; RAM at steady state the same).
+        # Off: -More @{VICTORY_CARD_BUFFERS_MIN_KB='16384'; VICTORY_CARD_BUFFERS_MB='256'}.
+        $settings.VICTORY_CARD_BUFFERS_MIN_KB = '4096'; $settings.VICTORY_CARD_BUFFERS_MB = '768'
     }
     if (-not $PSBoundParameters.ContainsKey('Console')) { $Console = 'series-s' }
     if (-not $PSBoundParameters.ContainsKey('WarmPipelines')) { $WarmPipelines = $true }
