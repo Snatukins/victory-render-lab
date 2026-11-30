@@ -73,3 +73,14 @@ it 144-146 ms, FILL_TITLE 0 with it 153-164 ms. The 4060 profile is now FILL_TIT
 - Prelude texture uploads through the copy queue (`VICTORY_TEXTURE_UP_QUEUE`): 123 ms either way. Kept, off.
 - Copy-queue first uploads not turned down for memory pressure (`VICTORY_UPLOAD_AHEAD_UNGATED`): 123 ms either
   way at steady state; start lag not measured. Kept, off.
+
+## Translator: RDNA's short float forms on the RTX 4060 (branch `render-lab/rdna-forms`, not merged)
+
+Console code against our DXIL for the hot programs: legacy multiplies are 7-15 % of their instructions
+(shadow masks 811 of 6,177; `82a2ad6d` 998 of 10,308), and our shadow-mask DXIL has 14,500 operations against
+6,177 console instructions, much of it the portable legacy multiply (two bitcasts, two ands, two compares, an or
+and a select each). `VICTORY_HOST_RDNA=1` at run time selects the short forms written for AMD cards. On the RTX
+4060 the game died silently twice in a row with it (50 s into the cell once, during the load once; no device
+removal logged), while the control run with the portable forms ran (141.8 ms, 5,106 draws). Not merged. Next
+attempt: one form at a time (`VICTORY_RDNA_FLOAT` bits: 1 max/min, 2 legacy, 4 med3, 8 fract) to find the one
+that breaks, then a portable legacy multiply of two to three operations.
