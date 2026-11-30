@@ -198,6 +198,9 @@ fn optional_skip(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 /// Whether the optional skip `switch` is on now: its `VICTORY_AB` phase in a diagnostics build, else
 /// its variable is `1`. Off while the ray-tracing builder is on (the rays then find something).
 fn skipping(switch: &'static str) -> bool {
+    if switch == "VICTORY_SKIP_SHADOW_MASK" && shadow_mask_half() && crate::frame::current() % 2 == 1 {
+        return !builder_on();
+    }
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick(switch) {
         return on && !builder_on();
@@ -205,6 +208,19 @@ fn skipping(switch: &'static str) -> bool {
     static ON: [OnceLock<bool>; 2] = [OnceLock::new(), OnceLock::new()];
     let slot = usize::from(switch == "VICTORY_SKIP_IDLE_RT");
     *ON[slot].get_or_init(|| !builder_on() && std::env::var_os(switch).is_some_and(|v| v == "1"))
+}
+
+/// Shadow masks every other frame (`VICTORY_SHADOW_MASK_HALF=1`; live with `VICTORY_AB`): the pass
+/// (about 10 ms a frame on the RTX 4060 at 105 ms) is left out on odd frames, which keep the masks
+/// the frame before wrote, so shadows trail a moving camera by a frame. Unlike leaving the pass out
+/// for good (`VICTORY_SKIP_SHADOW_MASK`), the masks are never left unwritten.
+fn shadow_mask_half() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SHADOW_MASK_HALF") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADOW_MASK_HALF").is_some_and(|v| v == "1"))
 }
 
 fn builder_on() -> bool {
