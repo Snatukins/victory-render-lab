@@ -26,7 +26,7 @@ This branch matters because a renderer that works on high-end hardware is only t
 | Check | Progress | Evidence |
 | :--- | :--- | :--- |
 | **Opening milestones** | ![Opening milestones, 80%](docs/progress/opening.svg) | Boot, title cards, a visible character and a lit scene observed in every recorded run. Repeatable completion at the performance target is open. |
-| **World speed** | ![World speed, 26.9% of target](docs/progress/world-speed.svg) | Standing in the cell: **about 124 ms median = 8.1 FPS** against a **30 FPS** target (8.06 / 30 = 26.9 %). The first build on this PC reached 1.1 FPS (3.7 %). |
+| **World speed** | ![World speed, 28.5% of target](docs/progress/world-speed.svg) | Standing in the cell: **about 117 ms median = 8.5 FPS** against a **30 FPS** target (8.54 / 30 = 28.5 %). The first build on this PC reached 1.1 FPS (3.7 %). |
 | **Full story and feature coverage** | ![Unmeasured](https://img.shields.io/badge/coverage-unmeasured-lightgrey) | No mission-by-mission or feature-by-feature audit has been done. |
 | **Shader coverage** | ![Unmeasured](https://img.shields.io/badge/coverage-unmeasured-lightgrey) | The integrated revision still needs a fresh shader census. |
 
@@ -42,6 +42,7 @@ the mean of matched A/B phases inside one run (same scene, settings and draw cou
 | Shadow-mask pass also left out (same run) | 197.1 ms | 5.07 | -13.9 % with the row above | **not shipped**: the GPU reset once |
 | DLSS Performance instead of Balanced | -9 % | n/a | -9 % | opt-in, costs sharpness |
 | Title buffers from 4 MB in card memory, 768 MB pool (same-day control with the 16 MB / 256 MB policy: 229.4 ms, 4.36 FPS) | 157.7 ms | 6.34 | **-31 %** | default on the 4060 profile; one run per side, GPU time 158 to 91 ms |
+| Translator: the console's legacy multiply in about half the operations (`VICTORY_LEGACY_SHORT`, same results; same-session control 123.6 ms) | 117.1 ms | 8.54 | **-5 %** | default on the 4060 profile |
 | In-place argument clamps in batches instead of one pass per draw, `VICTORY_FILL_TITLE` off (matched phases: a clamp per draw 152-156 ms) | about 124 ms | 8.1 | **-21 %** | default on the 4060 profile; `-Fast` adds `FILL_TITLE` back: about 107 ms, 9.3 FPS, but papers on the walls blink |
 
 Frame generation is off in every run, so these are rendered frames. **Why it is slow, and what the biggest
