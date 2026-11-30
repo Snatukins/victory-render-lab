@@ -26,7 +26,7 @@ This branch matters because a renderer that works on high-end hardware is only t
 | Check | Progress | Evidence |
 | :--- | :--- | :--- |
 | **Opening milestones** | ![Opening milestones, 80%](docs/progress/opening.svg) | Boot, title cards, a visible character and a lit scene observed in every recorded run. Repeatable completion at the performance target is open. |
-| **World speed** | ![World speed, 15.0% of target](docs/progress/world-speed.svg) | Standing in the cell: **221.6 ms median = 4.5 FPS** against a **30 FPS** target (4.51 / 30 = 15.0 %). The first build on this PC reached 1.1 FPS (3.7 %). |
+| **World speed** | ![World speed, 21.1% of target](docs/progress/world-speed.svg) | Standing in the cell: **157.7 ms median = 6.3 FPS** against a **30 FPS** target (6.34 / 30 = 21.1 %). The first build on this PC reached 1.1 FPS (3.7 %). |
 | **Full story and feature coverage** | ![Unmeasured](https://img.shields.io/badge/coverage-unmeasured-lightgrey) | No mission-by-mission or feature-by-feature audit has been done. |
 | **Shader coverage** | ![Unmeasured](https://img.shields.io/badge/coverage-unmeasured-lightgrey) | The integrated revision still needs a fresh shader census. |
 
@@ -41,9 +41,17 @@ the mean of matched A/B phases inside one run (same scene, settings and draw cou
 | Idle ray passes left out `VICTORY_SKIP_IDLE_RT=1` (a later run: 228.8 ms with nothing left out, 4.37 FPS) | 214.3 ms | 4.67 | **-6.3 %** | opt-in `-Fast`, clean in 3 phases |
 | Shadow-mask pass also left out (same run) | 197.1 ms | 5.07 | -13.9 % with the row above | **not shipped**: the GPU reset once |
 | DLSS Performance instead of Balanced | -9 % | n/a | -9 % | opt-in, costs sharpness |
+| Title buffers from 4 MB in card memory, 768 MB pool (same-day control with the 16 MB / 256 MB policy: 229.4 ms, 4.36 FPS) | 157.7 ms | 6.34 | **-31 %** | default on the 4060 profile; one run per side, GPU time 158 to 91 ms |
 
-Frame generation is off in every run, so these are rendered frames. The remaining cost is the GPU
-(about 180 of 225 ms), so the next large gain needs GPU work, not CPU waits.
+Frame generation is off in every run, so these are rendered frames. **Why it is slow, and what the biggest
+fix was.** The console has one pool of fast memory; a PC with 8 GB of card memory and 16 GB of system RAM has two,
+and the translated title treats card buffers as shared system memory by default. Shaders then read and write them
+over the PCIe link, which is far slower than card memory. Our profile inherited a laptop policy that allowed only
+buffers of 16 MB and up (256 MB in all) on the card, so 11 buffers (272 MB) were there and the rest crossed PCIe.
+Allowing buffers from 4 MB up (768 MB in all) puts 45 buffers (498 MB) on the card, which cut GPU time in the cell
+from 158 to 91 ms. It costs about 370 MB of card memory (4.7 of 7.2 GB in use; steady-state free RAM unchanged).
+Builds that run faster than this one mostly have more card memory and RAM to keep everything local, or a faster
+CPU and card; closing that gap on 8 GB and 16 GB is the work here. The GPU is still the limit (about 91 of 158 ms).
 
 **What was measured and ruled out** (one write-up each in [docs](docs/)): [texture lag](docs/texture-look-250-2026-11-29.md)
 follows the title's own streaming speed, not the look interval; [memory](docs/midtier-track3-memory-2026-11-29.md)
@@ -57,7 +65,7 @@ Still open: the glowing white/violet eyes in close-ups (intermittent, [capture](
 dark characters from the missing ray-traced light ([ambient 1.0](docs/ambient-1-0-2026-11-29.md)), flat textures at scene starts.
 
 **Local run configuration.** RTX 4060 8 GB, Ryzen 5 5600, 16 GB RAM, Series S profile, 1920×1080 output,
-DLSS Balanced, frame generation off, `VICTORY_AMBIENT=0.8`. Launch options live in
+DLSS Balanced, frame generation off, `VICTORY_AMBIENT=1.0`. Launch options live in
 [docs/launch-options-4060.md](docs/launch-options-4060.md).
 
 ## What this repo adds
