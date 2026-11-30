@@ -44,3 +44,12 @@ buffer or image write. Not found yet; candidates are render-target writes and co
 The 4060 profile uses the batch with a full wait before each batched execution: 154 to 141 ms (about -8 %),
 blinking as with a clamp per execution. Off: `-More @{VICTORY_PORT_CONSTANTS_ORDER_ALONE='1'}`. The other 36 ms
 (to 105 ms) need the missing ordering found and kept narrow.
+
+## Later the same evening: no wait between back-to-back batched executions
+
+`VICTORY_PORT_CONSTANTS_BATCH_WAIT_RUNS=1` waits only when something other than a batched in-place execution
+was recorded since the last wait. In the cell that is never the case (0 waits a frame), so it is the same as
+no wait: standing 100-103 ms, walking blinking 5.0 pixels a frame (no wait 6.0-7.5, a wait before each 1.5;
+this run walked more, so all numbers are higher than the earlier ones). The batched draws depend on each other:
+a draw reads what the one before it wrote, without a write the shader classification sees. The 4060 profile
+keeps the wait (`..._BATCH_WAIT_RUNS=0`); `-Fast` leaves it out (102 ms, occasional blinking).

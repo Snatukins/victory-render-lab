@@ -433,6 +433,13 @@ fn batch_wait_dirty() -> bool {
     crate::toggled!("VICTORY_PORT_CONSTANTS_BATCH_WAIT_DIRTY")
 }
 
+/// With [`batch_wait`]: no wait between batched in-place executions that follow one another
+/// with nothing else recorded between them (and write nothing themselves); one before the first
+/// of such a run (`VICTORY_PORT_CONSTANTS_BATCH_WAIT_RUNS=0`: as [`batch_wait_dirty`] says).
+fn batch_wait_runs() -> bool {
+    crate::toggled!("VICTORY_PORT_CONSTANTS_BATCH_WAIT_RUNS")
+}
+
 /// Since the last line: indirect executions with arguments in place, those
 /// clamped alone for it, and the 1 MiB ranges they came from (diagnostics).
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -621,6 +628,9 @@ pub(crate) struct State {
     /// Whether a draw or dispatch whose shaders can store to buffers was recorded since the last
     /// full wait (the title's barrier, or one of ours): [`batch_wait`].
     dirty: bool,
+    /// Whether anything but a batched in-place execution was recorded since the last full wait
+    /// ([`batch_wait_runs`]).
+    other: bool,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -4605,6 +4615,7 @@ impl State {
     /// from here on.
     fn buffers_written(&mut self) {
         self.dirty = true;
+        self.other = true;
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
@@ -4632,6 +4643,7 @@ impl State {
                 &pipeline.name,
             );
         }
+        self.other = true;
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
             self.dirty = true;
@@ -4650,11 +4662,13 @@ impl State {
     pub(crate) fn copied(&mut self) {
         self.window = None;
         self.batch = None;
+        self.other = true;
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
         self.dirty = false;
+        self.other = false;
         if self.batch.as_ref().is_some_and(|b| b.wrote) {
             self.batch = None;
         }
@@ -4689,6 +4703,7 @@ impl State {
         self.batch = None;
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
         self.dirty = false;
+        self.other = false;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
@@ -4819,13 +4834,16 @@ impl State {
         } else {
             None
         };
+        let batched_in_place = ordered && batch.is_some();
         if let Some((scratch, place)) = &batch {
             self.window = None;
             // The full wait a clamp of its own had (`batch_wait`): what earlier draws wrote is
             // there for this one.
-            if ordered && batch_wait() && (!batch_wait_dirty() || self.dirty) {
+            let needed = if batch_wait_runs() { self.other } else { !batch_wait_dirty() || self.dirty };
+            if ordered && batch_wait() && needed {
                 crate::indirect::full_wait(list);
                 self.dirty = false;
+                self.other = false;
             }
             // Diagnostics: is the record the batch clamped still the one there now?
             if ordered && crate::indirect::batch_verify() {
@@ -4958,6 +4976,7 @@ impl State {
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
+        let was_other = self.other;
         if kind == DISPATCH {
             self.buffers_written();
         } else {
@@ -4967,6 +4986,10 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 "ExecuteIndirect",
             );
+        }
+        // A run of batched in-place executions that write nothing needs no wait between them.
+        if batched_in_place && !p.stages.iter().any(|s| s.translated().stores || s.translated().image_writes) {
+            self.other = was_other;
         }
         // The scratch buffer stays readable as arguments: the next draw of
         // the window reads it with no barrier, and the next clamp moves it

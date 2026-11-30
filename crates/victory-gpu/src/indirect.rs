@@ -772,8 +772,12 @@ pub(crate) fn verify_batched(list: &HostList, src: &ID3D12Resource, offset: u64,
     }
 }
 
+/// Full waits recorded by [`full_wait`] since the last frame line.
+pub(crate) static FULL_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// One full wait (a UAV barrier on everything) in `list`.
 pub(crate) fn full_wait(list: &HostList) {
+    FULL_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: an open list.
     unsafe { list.list.ResourceBarrier(&[uav_barrier()]) };
 }

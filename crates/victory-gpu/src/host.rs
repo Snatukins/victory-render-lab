@@ -11566,6 +11566,10 @@ impl Meter {
             tracing::info!(
                 "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
             );
+            let batch_waits = crate::indirect::FULL_WAITS.swap(0, Ordering::Relaxed) as f64 / frames;
+            if batch_waits > 0.0 {
+                tracing::info!("full waits before batched in-place executions (VICTORY_PORT_CONSTANTS_BATCH_WAIT): {batch_waits:.0} a frame");
+            }
             if crate::indirect::batch_verify() {
                 let [stale, checked] = [0, 1].map(|i| BATCH_STALE[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 tracing::info!(

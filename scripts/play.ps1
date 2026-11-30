@@ -293,6 +293,7 @@ if ($Machine -eq '4060') {
         # Off: -More @{VICTORY_PORT_CONSTANTS_ORDER_ALONE='1'}.
         $settings.VICTORY_PORT_CONSTANTS_ORDER_ALONE = '0'
         $settings.VICTORY_PORT_CONSTANTS_BATCH_WAIT = '1'; $settings.VICTORY_PORT_CONSTANTS_BATCH_WAIT_DIRTY = '0'
+        $settings.VICTORY_PORT_CONSTANTS_BATCH_WAIT_RUNS = '0'
     }
     if (-not $PSBoundParameters.ContainsKey('Console')) { $Console = 'series-s' }
     if (-not $PSBoundParameters.ContainsKey('WarmPipelines')) { $WarmPipelines = $true }
@@ -339,6 +340,9 @@ if ($Fast) {
     # The other ray passes that find nothing without BVH (docs/gpu-pass-switches-2026-11-29.md): about -6 %.
     # VICTORY_SKIP_SHADOW_MASK stays off: -7 % but the GPU reset once in three phases with it on.
     $settings.VICTORY_SKIP_IDLE_RT = '1'
+    # No full wait before batched in-place executions: 136 -> 102 ms standing in the cell (matched phases),
+    # but papers on the walls blink now and then while walking (docs/batched-clamps-2026-11-30.md).
+    if ($Machine -eq '4060' -and -not $Safe) { $settings.VICTORY_PORT_CONSTANTS_BATCH_WAIT = '0' }
     if (-not $PSBoundParameters.ContainsKey('Graphics')) { $Graphics = 'low' }
 }
 if ($Fsr -or $Dlss) { $settings.Remove('VICTORY_UPSCALER') }
