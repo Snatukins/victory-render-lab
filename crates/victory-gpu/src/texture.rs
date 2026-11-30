@@ -44,7 +44,6 @@ pub(crate) struct Staging {
     /// Back in the pool with the last list that names it.
     _piece: Option<crate::pool::StagingPiece>,
     /// Its bytes.
-    #[cfg(feature = "diagnostics")]
     size: u64,
     data: *mut u8,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
@@ -1066,10 +1065,19 @@ impl PreludeUpload {
         Some(first_upload)
     }
 
+    /// The staging buffer and the range of it the copy reads (offset, bytes), to bring it up to
+    /// the card's memory first (`crate::host::upq`).
+    pub(crate) fn staged(&self) -> (&ID3D12Resource, u64, u64) {
+        (&self.staging.buffer, self.staging.base, self.staging.size)
+    }
+
     /// Records the copy of the staging buffer into the host texture on
     /// `list` (the prelude), the host texture in the copy destination state.
-    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
+    /// `from`: the staging range brought up to a buffer of ours in the card's memory, and where it
+    /// lies there ([`PreludeUpload::staged`]); `None`: from the staging buffer itself.
+    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList, from: Option<(&ID3D12Resource, u64)>) {
         let texture = &self.copy.texture;
+        let (source, base) = from.unwrap_or((&self.staging.buffer, self.staging.base));
         // The staging buffer lives as long as `self.staging`, which the
         // list's steps hold until it is reset.
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
@@ -1083,11 +1091,11 @@ impl PreludeUpload {
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
-                pResource: unsafe { std::mem::transmute_copy(&self.staging.buffer) },
+                pResource: unsafe { std::mem::transmute_copy(source) },
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: self.staging.base + footprint.Offset,
+                        Offset: base + footprint.Offset,
                         ..*footprint
                     },
                 },
@@ -2295,7 +2303,6 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         buffer,
         base,
         _piece: piece,
-        #[cfg(feature = "diagnostics")]
         size: total,
         data,
         footprints,
