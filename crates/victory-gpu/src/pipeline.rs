@@ -141,6 +141,8 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
+    /// Whether it has an image store or atomic ([`image_writes`]); true when its code is not known.
+    pub(crate) image_writes: bool,
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
@@ -241,6 +243,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let image_writes = programs.is_empty() || programs.iter().any(image_writes);
     let binding_writes = writes::Writes::for_container(container);
     let used = programs
         .into_iter()
@@ -261,6 +264,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         tables,
         stores,
         stores_by_address,
+        image_writes,
         picks: Default::default(),
     })
 }
@@ -416,6 +420,20 @@ fn stores(program: &victory_shader::NativeProgram) -> bool {
             Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
             _ => false,
         }
+    })
+}
+
+/// Whether a console program writes images (textures through views): an
+/// image store or atomic, or code that does not decode. Not in [`stores`]
+/// (no buffer's host copy changes), but a later draw may read what it wrote.
+#[cfg(windows)]
+fn image_writes(program: &victory_shader::NativeProgram) -> bool {
+    use victory_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        i.encoding == Encoding::Mimg && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
     })
 }
 

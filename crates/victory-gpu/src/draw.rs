@@ -4636,6 +4636,9 @@ impl State {
             self.batch = None;
             self.dirty = true;
         }
+        if p.is_some_and(|p| p.stages.iter().any(|stage| stage.translated().image_writes)) {
+            self.dirty = true;
+        }
         if let Some(p) = p
             && p.stages.iter().any(|s| s.shader.probe.is_some())
         {

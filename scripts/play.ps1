@@ -285,6 +285,14 @@ if ($Machine -eq '4060') {
         # (RTX 4060, DLSS Balanced; 45 copies, 498 MB; card 4.7 of 7.2 GB; RAM at steady state the same).
         # Off: -More @{VICTORY_CARD_BUFFERS_MIN_KB='16384'; VICTORY_CARD_BUFFERS_MB='256'}.
         $settings.VICTORY_CARD_BUFFERS_MIN_KB = '4096'; $settings.VICTORY_CARD_BUFFERS_MB = '768'
+        # In-place indirect arguments clamped in batches, with one full wait (no clamp pass) before each
+        # such execution: 154 -> 141 ms in matched A/B phases standing in the cell (3,867 such executions a
+        # frame). Without the wait (105 ms) papers on the cell walls blink while walking: the batched draws
+        # miss the wait each clamp of its own had (docs/batched-clamps-2026-11-30.md). Blinking counted from
+        # the recording while walking: 0.2 pixels a frame, as with a clamp per execution.
+        # Off: -More @{VICTORY_PORT_CONSTANTS_ORDER_ALONE='1'}.
+        $settings.VICTORY_PORT_CONSTANTS_ORDER_ALONE = '0'
+        $settings.VICTORY_PORT_CONSTANTS_BATCH_WAIT = '1'; $settings.VICTORY_PORT_CONSTANTS_BATCH_WAIT_DIRTY = '0'
     }
     if (-not $PSBoundParameters.ContainsKey('Console')) { $Console = 'series-s' }
     if (-not $PSBoundParameters.ContainsKey('WarmPipelines')) { $WarmPipelines = $true }
@@ -331,11 +339,6 @@ if ($Fast) {
     # The other ray passes that find nothing without BVH (docs/gpu-pass-switches-2026-11-29.md): about -6 %.
     # VICTORY_SKIP_SHADOW_MASK stays off: -7 % but the GPU reset once in three phases with it on.
     $settings.VICTORY_SKIP_IDLE_RT = '1'
-    # In-place indirect arguments clamped in batches opened after the last shader that may write buffers,
-    # not one clamp pass with a full wait per execution: 156 -> 104 ms in matched A/B phases standing in
-    # the cell (RTX 4060, 3,867 such executions a frame, 3,200 of them mesh draws). Not a default: while
-    # the camera moves, papers on the cell walls come and go (stale records; none with a still camera).
-    $settings.VICTORY_PORT_CONSTANTS_ORDER_ALONE = '0'
     if (-not $PSBoundParameters.ContainsKey('Graphics')) { $Graphics = 'low' }
 }
 if ($Fsr -or $Dlss) { $settings.Remove('VICTORY_UPSCALER') }
