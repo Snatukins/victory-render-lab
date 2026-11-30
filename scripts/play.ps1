@@ -276,7 +276,9 @@ if ($Machine -eq '4060') {
         # wrote that page in the last 600 frames. RTX 4060, standing and walking, A/B in one run:
         # 5-10 % lower frame time in 9 of 9 comparable pairs (docs/fill-title-confirm-2026-11-29.md).
         # Risk: a constant a shader writes later is read as it was. Off: -More @{VICTORY_FILL_TITLE='0'}.
-        $settings.VICTORY_FILL_TITLE = '2'
+        # Off since November 30: with the batched clamps below its race shows (papers on the cell walls blink
+        # while walking, 3.9-4.7 against 0.7-1.1 pixels a frame); -Fast turns it back on.
+        $settings.VICTORY_FILL_TITLE = '0'
         # Stand-in for the ray-traced indirect light: 1.0 lights characters more than 0.8 at no frame cost
         # (docs/ambient-1-0-2026-11-29.md, docs/ambient-corridor-2026-11-29.md). Off: -More @{VICTORY_AMBIENT='0.8'}.
         $settings.VICTORY_AMBIENT = '1.0'
@@ -292,8 +294,9 @@ if ($Machine -eq '4060') {
         # the recording while walking: 0.2 pixels a frame, as with a clamp per execution.
         # Off: -More @{VICTORY_PORT_CONSTANTS_ORDER_ALONE='1'}.
         $settings.VICTORY_PORT_CONSTANTS_ORDER_ALONE = '0'
-        $settings.VICTORY_PORT_CONSTANTS_BATCH_WAIT = '1'; $settings.VICTORY_PORT_CONSTANTS_BATCH_WAIT_DIRTY = '0'
-        $settings.VICTORY_PORT_CONSTANTS_BATCH_WAIT_RUNS = '0'
+        # No wait before each: what blinked without it was VICTORY_FILL_TITLE=2 (off above). Matched phases standing:
+        # FILL_TITLE 0 without the wait 119-125 ms, FILL_TITLE 2 with it 144-146 ms.
+        $settings.VICTORY_PORT_CONSTANTS_BATCH_WAIT = '0'
     }
     if (-not $PSBoundParameters.ContainsKey('Console')) { $Console = 'series-s' }
     if (-not $PSBoundParameters.ContainsKey('WarmPipelines')) { $WarmPipelines = $true }
@@ -340,9 +343,9 @@ if ($Fast) {
     # The other ray passes that find nothing without BVH (docs/gpu-pass-switches-2026-11-29.md): about -6 %.
     # VICTORY_SKIP_SHADOW_MASK stays off: -7 % but the GPU reset once in three phases with it on.
     $settings.VICTORY_SKIP_IDLE_RT = '1'
-    # No full wait before batched in-place executions: 136 -> 102 ms standing in the cell (matched phases),
-    # but papers on the walls blink now and then while walking (docs/batched-clamps-2026-11-30.md).
-    if ($Machine -eq '4060' -and -not $Safe) { $settings.VICTORY_PORT_CONSTANTS_BATCH_WAIT = '0' }
+    # Small fills that do not wait for flights (VICTORY_FILL_TITLE=2): 119-125 -> 105-111 ms standing in the
+    # cell (matched phases), but papers on the walls blink now and then while walking.
+    if ($Machine -eq '4060' -and -not $Safe) { $settings.VICTORY_FILL_TITLE = '2' }
     if (-not $PSBoundParameters.ContainsKey('Graphics')) { $Graphics = 'low' }
 }
 if ($Fsr -or $Dlss) { $settings.Remove('VICTORY_UPSCALER') }

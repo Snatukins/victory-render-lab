@@ -53,3 +53,13 @@ no wait: standing 100-103 ms, walking blinking 5.0 pixels a frame (no wait 6.0-7
 this run walked more, so all numbers are higher than the earlier ones). The batched draws depend on each other:
 a draw reads what the one before it wrote, without a write the shader classification sees. The 4060 profile
 keeps the wait (`..._BATCH_WAIT_RUNS=0`); `-Fast` leaves it out (102 ms, occasional blinking).
+
+## The cause: VICTORY_FILL_TITLE=2
+
+Walking, no wait before batched executions, `VICTORY_AB=20,VICTORY_UPLOAD_AHEAD,VICTORY_FILL_TITLE`: blinking
+3.9-4.7 pixels a frame with `VICTORY_FILL_TITLE=2`, 0.7-1.1 without it; the copy queue's texture uploads make no
+difference. `FILL_TITLE=2` lets small fills of title memory skip the wait for flights ("a constant a shader writes
+later is read as it was"); the waits of the slow modes kept the card behind enough to hide that. Standing,
+matched phases: FILL_TITLE 0 without the wait 119-125 ms, FILL_TITLE 2 without it 105-111 ms, FILL_TITLE 2 with
+it 144-146 ms, FILL_TITLE 0 with it 153-164 ms. The 4060 profile is now FILL_TITLE 0 without the wait (about
+-15 % against the evening's default, no blinking); `-Fast` turns FILL_TITLE 2 back on (about 110 ms, blinks).

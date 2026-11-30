@@ -433,6 +433,18 @@ fn batch_wait_dirty() -> bool {
     crate::toggled!("VICTORY_PORT_CONSTANTS_BATCH_WAIT_DIRTY")
 }
 
+/// With [`batch_wait`]: a wait only before batched in-place executions whose pipeline blends
+/// (`VICTORY_PORT_CONSTANTS_BATCH_WAIT_BLEND=1`; off unless asked): a blending draw reads its
+/// targets, where the one before it may still be writing (the papers on the cell walls).
+fn batch_wait_blend() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PORT_CONSTANTS_BATCH_WAIT_BLEND") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_CONSTANTS_BATCH_WAIT_BLEND").is_some_and(|v| v == "1"))
+}
+
 /// With [`batch_wait`]: no wait between batched in-place executions that follow one another
 /// with nothing else recorded between them (and write nothing themselves); one before the first
 /// of such a run (`VICTORY_PORT_CONSTANTS_BATCH_WAIT_RUNS=0`: as [`batch_wait_dirty`] says).
@@ -4839,7 +4851,13 @@ impl State {
             self.window = None;
             // The full wait a clamp of its own had (`batch_wait`): what earlier draws wrote is
             // there for this one.
-            let needed = if batch_wait_runs() { self.other } else { !batch_wait_dirty() || self.dirty };
+            let needed = if batch_wait_blend() {
+                p.blends
+            } else if batch_wait_runs() {
+                self.other
+            } else {
+                !batch_wait_dirty() || self.dirty
+            };
             if ordered && batch_wait() && needed {
                 crate::indirect::full_wait(list);
                 self.dirty = false;
