@@ -225,9 +225,16 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
     runs.iter().any(|list| {
         list.deferred().copies.iter().any(|step| {
             let hit = match step {
-                Step::Refresh(shadow, at, len) => copies
-                    .iter()
-                    .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
+                Step::Refresh(shadow, at, len) => copies.iter().any(|w| {
+                    let (a, b) = (w.from.max(*at), w.to.min(*at + *len));
+                    a < b
+                        && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))
+                        // (Nor an import refreshed where the copy wrote an import: both are title memory
+                        // itself, written by the card in order.)
+                        && !(copy_mirrors() && shadow.in_place() && w.shadow.as_ref().is_some_and(|s| s.in_place()))
+                        // (Unless the card copy wrote this host copy there too.)
+                        && !copies.iter().any(|v| v.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, shadow)) && v.from <= a && b <= v.to)
+                }),
                 Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < *to && *from < w.to),
                 Step::Plane((at, len), _) => copies.iter().any(|w| w.from < at.saturating_add(*len) && *at < w.to),
                 _ => false,
@@ -235,7 +242,17 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
             #[cfg(feature = "diagnostics")]
             if hit {
                 let (kind, at, len, span) = match step {
-                    Step::Refresh(shadow, at, len) => ("a refresh of another host copy", *at, *len, shadow.span()),
+                    // (With the range of the copy in the way, start and length.)
+                    Step::Refresh(_, at, len) => {
+                        let w = copies.iter().find(|w| w.from < *at + *len && *at < w.to);
+                        let (a, b) = w.map_or((0, 0), |w| (w.from, w.to));
+                        let kind = match w.and_then(|w| w.shadow.as_ref()) {
+                            Some(s) if s.in_place() => "a refresh of another host copy (the copy wrote an import)",
+                            Some(_) => "a refresh of another host copy (the copy wrote a host copy)",
+                            None => "a refresh of another host copy (the copy wrote no host copy)",
+                        };
+                        (kind, *at, *len, (a as u64, (b - a) as u64))
+                    }
                     Step::Host(_, (from, to)) => ("a step of ours on the CPU", *from, to - from, (0, 0)),
                     Step::Plane((at, len), _) => ("a movie plane", *at, *len, (0, 0)),
                     _ => ("", 0, 0, (0, 0)),
@@ -720,6 +737,24 @@ fn aliased_reads() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_GPU_READS_ALIASED").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_CARD_COPY_MIRRORS=1`: a buffer copy done on the card that writes an import (title memory
+/// itself, `VICTORY_INPLACE_GPU_COPY_DESTS`) also writes every other host copy of those bytes, in the
+/// same list, and declares them as it does its destination. What the card writes to an import never
+/// lands (nothing is compared or put back), so nothing would tell those copies: their refresh reads
+/// title memory before the copy has run, and later finds no change there to bring in. Without it a
+/// later submission refreshing one waited for the copy's flight ([`copied_read`]): 70-80 ms a frame in
+/// the cell (a 1.25 MB buffer holding bytes of the title's 20 KB copy).
+static MIRRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn copy_mirrors() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_CARD_COPY_MIRRORS") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_COPY_MIRRORS").is_some_and(|v| v == "1"))
 }
 
 fn holder_with_imports(
@@ -1235,6 +1270,8 @@ impl Host {
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
         let mut room = HashMap::default();
         let mut end = 0u64;
+        // (Index of the copy's op, a host copy that also holds part of its destination, that part.)
+        let mut mirrored: Vec<(usize, Arc<Shadow>, usize, usize)> = Vec::new();
         for &Planned { index: i, level, redirect } in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
@@ -1292,6 +1329,14 @@ impl Host {
                         to: dst + len,
                         copy: true,
                     });
+                    if copy_mirrors() {
+                        for mirror in crate::shadow::mirrors(dst as u64, (dst + len) as u64, &to) {
+                            let (start, size) = mirror.span();
+                            let (a, b) = (dst.max(start as usize), (dst + len).min((start + size) as usize));
+                            writers.push(Writer { shadow: Some(mirror.clone()), from: a, to: b, copy: true });
+                            mirrored.push((ops.len(), mirror, a, b));
+                        }
+                    }
                     held.clear();
                     To::Copy(to, dst)
                 }
@@ -1329,6 +1374,16 @@ impl Host {
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
         };
+        // The copies' bytes also into the other host copies of their destinations
+        // (`VICTORY_CARD_COPY_MIRRORS`): from the same place between, behind its read.
+        for (op, mirror, a, b) in mirrored {
+            let (from, at, level, dst) = match &ops[op] {
+                Op { from, at, level, to: To::Copy(_, dst), .. } => (from.clone(), *at, *level, *dst),
+                _ => continue,
+            };
+            ops.push(Op { from: (from.0, from.1 + (a - dst)), len: b - a, at: at + (a - dst) as u64, level, to: To::Copy(mirror, a) });
+            MIRRORS.fetch_add(1, Ordering::Relaxed);
+        }
         // First every refresh, then the writes: the bytes compared with are
         // the title's. (One step for each host copy, over all that is read of
         // it: a flush brings a copy up to date from the first range asked for
@@ -1457,10 +1512,11 @@ pub(super) fn log(frames: f64) {
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
-         copies, {:.1} KB; {:.2} submissions refused and waited",
+         copies (of them {:.2} into other host copies of a destination, VICTORY_CARD_COPY_MIRRORS), {:.1} KB; {:.2} submissions refused and waited",
         stage(),
         d[0],
         d[1],
+        MIRRORS.swap(0, Ordering::Relaxed) as f64 / frames,
         d[2] / 1024.0,
         d[3],
     );
