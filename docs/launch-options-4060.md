@@ -74,3 +74,10 @@ With `VICTORY_INPLACE_GPU_READS=1`: a buffer copy whose source lies in an import
 also hold is done on the card, in order behind the flights, instead of waiting for them. With
 `VICTORY_FILL_TITLE_FILLS=1` this is the next refusal: "imported source aliases mapped title memory", 64 ms a frame
 for a 20 KB copy from the title's 174 MB heap.
+
+## `VICTORY_INPLACE_GPU_COPY_DESTS=1` (experimental, off)
+
+A buffer copy done on the card may write an import (title memory itself); with the switch above also one that
+mapped views hold. With the three switches above the 20 KB copy was refused next for its destination ("imported
+destination is kept on the old path"): it copies within the 174 MB heap. Overlapping mirrors and textures of the
+written bytes are not told, as for the draws' own writes to the import.

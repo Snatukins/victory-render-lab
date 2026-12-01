@@ -670,7 +670,20 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
 /// write is there: the one they all write it through, or without any the
 /// one shaders would be given.
 fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
-    holder_with_imports(writers, from, to, false, "imported destination is kept on the old path")
+    holder_with_imports(writers, from, to, copy_dests(), "imported destination is kept on the old path")
+}
+
+/// `VICTORY_INPLACE_GPU_COPY_DESTS=1`: a buffer copy done on the card may write an import (title memory
+/// itself, [`Shadow::gpu_writes`] declares the range as shader writes there do). With
+/// `VICTORY_INPLACE_GPU_READS_ALIASED` also one that mapped views hold. Not done: overlapping mirrors and
+/// textures of those bytes are not told, as for the draws' own writes to the import.
+fn copy_dests() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_INPLACE_GPU_COPY_DESTS") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_GPU_COPY_DESTS").is_some_and(|v| v == "1"))
 }
 
 fn source_holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
