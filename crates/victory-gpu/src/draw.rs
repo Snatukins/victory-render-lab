@@ -1835,8 +1835,14 @@ impl State {
             crate::list::ensure_state(list, t as This, RENDER_TARGET);
         }
         if self.depth != 0 {
-            // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
+            // A depth texture shaders also write: what they wrote, first. Not for a draw that
+            // neither tests nor writes depth or stencil (`VICTORY_DEPTH_UNUSED_SKIP`): the target
+            // is bound beside it, but nothing of it is read or written, and counting the draw as a
+            // write cost a copy between the texture and its twin each frame (the 4K interface
+            // targets in the cell: its first draw there took 1.3 ms, the others 9 us).
+            if !depth_unused_skip() || prepared_depth_used(self.pipeline) {
+                list.twin_use(self.depth as This, false, true);
+            }
             // A view that writes neither plane keeps the texture readable:
             // the depth read state, together with the shader read states
             // if this draw's shaders read the same texture (the write state
@@ -5126,6 +5132,21 @@ pub(crate) fn view_kind(view: &View) -> Option<ResourceType> {
         View::Unordered(..) | View::Placed(true, ..) => Some(ResourceType::Uav),
         _ => None,
     }
+}
+
+/// `VICTORY_DEPTH_UNUSED_SKIP=1`: see `prepare_for`.
+fn depth_unused_skip() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_DEPTH_UNUSED_SKIP") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DEPTH_UNUSED_SKIP").is_some_and(|v| v == "1"))
+}
+
+/// Whether the pipeline `pipeline` names tests or writes depth or stencil (true if unknown).
+fn prepared_depth_used(pipeline: usize) -> bool {
+    crate::pipeline::host_pipeline(pipeline as This).is_none_or(|p| p.depth_used)
 }
 
 /// The host state a depth view needs of its texture: the read state if the

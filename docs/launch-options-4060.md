@@ -109,3 +109,11 @@ Result: the card copy wrote an import at `0x1caadd310` (20 KB) and the refreshed
 switches on: **104.9 ms** (121 the same day without), blinking 0.23 px/frame (about 1.3 without); walking A/B on this
 switch: 0.4 against 0.5. Frames checked: same picture. The settles left are for "lists in the air" (33.6 ms a frame in
 1.8 waits). All five are on in the 4060 profile.
+
+## `VICTORY_DEPTH_UNUSED_SKIP=1` (experimental)
+
+A draw whose pipeline neither tests nor writes depth or stencil no longer counts as writing the depth target bound
+beside it. The game's 4K interface plane is cleared by a blit (`VS_Blit`/`PS_BlitColour`) with a 3840x2160 depth
+target bound and depth off; counted as a write, it cost a copy between that depth texture and its colour twin each
+frame (10 twin copies a frame in the cell). The first draw on the 4K target took 1.3 ms (median, 378 samples), the
+next ones 9 us.

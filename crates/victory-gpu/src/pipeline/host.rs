@@ -403,9 +403,16 @@ pub(crate) struct HostPipeline {
     pub(crate) state: String,
     /// Whether a render target of it blends (reads what is there): decals and the like.
     pub(crate) blends: bool,
+    /// Whether its draws test or write depth or stencil (or use depth bounds): if not, the depth
+    /// target bound beside them is not touched ([`depth_used`]).
+    pub(crate) depth_used: bool,
 }
 
 /// Whether any render target of `g` blends.
+fn depth_used(g: &GraphicsState) -> bool {
+    g.depth.DepthEnable.as_bool() || g.depth.StencilEnable.as_bool() || g.depth_bounds
+}
+
 fn blends(g: &GraphicsState) -> bool {
     let n = (g.targets.NumRenderTargets as usize).clamp(1, 8);
     g.blend.RenderTarget[..n].iter().any(|t| t.BlendEnable.as_bool() || t.LogicOpEnable.as_bool())
@@ -660,6 +667,7 @@ impl HostPipeline {
                 rects: false,
                 state: String::new(),
                 blends: false,
+                depth_used: true,
             });
         }
         let Some(g) = g else {
@@ -719,6 +727,7 @@ impl HostPipeline {
                 rects: false,
                 state: String::new(),
                 blends: blends(g),
+                depth_used: depth_used(g),
             });
         }
 
@@ -840,6 +849,7 @@ impl HostPipeline {
             inputs: g.elements(),
             rects: rect_gs.is_some(),
             blends: blends(g),
+            depth_used: depth_used(g),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
