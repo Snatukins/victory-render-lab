@@ -97,3 +97,9 @@ settles about twice for every flight: a later submission refreshes another host 
 `0x1caac0000`) over bytes the card copy wrote, and reads them from title memory, where they are not until the copy
 has run (`card_steps::copied_read`). Blinking unchanged in every step. Next: patch that host copy on the card from
 the import, behind the copy, instead of waiting. All four switches stay off.
+
+## `VICTORY_CARD_COPY_MIRRORS=1` (experimental, off)
+
+With `VICTORY_INPLACE_GPU_COPY_DESTS`: a card copy that writes an import also writes every other host copy of
+those bytes in the same list, and declares them. What the card writes to an import never lands, so nothing told
+those host copies; a later refresh of one waited for the copy's flight (70-80 ms a frame in the cell).
