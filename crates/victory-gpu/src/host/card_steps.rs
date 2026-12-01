@@ -682,6 +682,20 @@ fn source_holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shado
     holder_with_imports(writers, from, to, allow, "imported source is disabled")
 }
 
+/// `VICTORY_INPLACE_GPU_READS_ALIASED=1` (with `VICTORY_INPLACE_GPU_READS`): a buffer copy's source in
+/// an import that the title's mapped views also hold is read on the card too, in order behind the
+/// flights, instead of waiting for them and reading it on the CPU. The title's draws read and write
+/// the same import on the card every frame. In the cell the frame's longest wait (56-64 ms of a
+/// 120 ms frame) was for such a copy of 20 KB from the title's 174 MB heap.
+fn aliased_reads() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_INPLACE_GPU_READS_ALIASED") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_GPU_READS_ALIASED").is_some_and(|v| v == "1"))
+}
+
 fn holder_with_imports(
     writers: &[Writer],
     from: usize,
@@ -712,7 +726,7 @@ fn holder_with_imports(
         if !allow {
             return Err(disabled);
         }
-        if crate::inplace::cover(from, to - from) != crate::inplace::Cover::None {
+        if !aliased_reads() && crate::inplace::cover(from, to - from) != crate::inplace::Cover::None {
             return Err("imported source aliases mapped title memory");
         }
     }

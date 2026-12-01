@@ -67,3 +67,10 @@ Plain run with it on (no A/B): 121.7 ms at 4,300-4,500 draws against 121.0 for t
 The fill no longer waits, but the frame still settles twice for every flight: the wait moves to the next read in
 the heap, a 20 KB buffer copy (56.3 ms a frame "for a buffer copy's source +0x5000"). The A/B phases' -7 % was
 an artifact of switching. A gain needs the copies too (which `FILL_TITLE=2` let go, with blinking); off.
+
+## `VICTORY_INPLACE_GPU_READS_ALIASED=1` (experimental, off)
+
+With `VICTORY_INPLACE_GPU_READS=1`: a buffer copy whose source lies in an import that the title's mapped views
+also hold is done on the card, in order behind the flights, instead of waiting for them. With
+`VICTORY_FILL_TITLE_FILLS=1` this is the next refusal: "imported source aliases mapped title memory", 64 ms a frame
+for a 20 KB copy from the title's 174 MB heap.
