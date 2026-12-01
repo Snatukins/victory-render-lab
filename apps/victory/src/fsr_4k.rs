@@ -172,6 +172,26 @@ pub(super) fn prepare_fsr_4k(image: &mut PreparedImage, preset: FsrPreset) -> Re
     Ok(())
 }
 
+/// `VICTORY_SDR_MODE=<w>x<h>` (one of the title's modes): the title's SDR display mode, 3840x2160 at
+/// 60 Hz in the image, becomes that size. The title sizes its interface plane and the buffers after
+/// the upscaler by it: in the cell on Series S two 3840x2160 targets (a full-screen pass and the
+/// interface's draws) took about 18 % of the card's time with the scene at 1129x635 and a 1080p
+/// output. `VICTORY_DISPLAY_MODE` (what DXGI reports) does not change them. Off unless set.
+pub(super) fn sdr_mode(image: &mut PreparedImage) -> Result<()> {
+    let Ok(spec) = std::env::var("VICTORY_SDR_MODE") else {
+        return Ok(());
+    };
+    let (w, h) = resolution::parse_output(&spec)
+        .with_context(|| format!("VICTORY_SDR_MODE={spec}: expected one of the title's modes, as 1920x1080"))?;
+    ensure!(image.original_hash.to_hex().as_str() == RETAIL_BUILD, "VICTORY_SDR_MODE: not the known retail build");
+    let mode = field::<16>(image, SDR_MODE)?;
+    ensure!(*mode == STOCK_SDR_MODE, "VICTORY_SDR_MODE: unexpected SDR mode in the image");
+    mode[0..4].copy_from_slice(&w.to_le_bytes());
+    mode[4..8].copy_from_slice(&h.to_le_bytes());
+    tracing::info!(width = w, height = h, "the title's SDR display mode (VICTORY_SDR_MODE)");
+    Ok(())
+}
+
 fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8; N]> {
     let offset = image
         .info

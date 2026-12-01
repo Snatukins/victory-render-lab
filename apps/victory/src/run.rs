@@ -199,6 +199,9 @@ pub fn run(
             profile = Some(preset);
         }
     }
+    if execute {
+        fsr_4k::sdr_mode(&mut prepared)?;
+    }
     let image = if let Some(preset) = profile {
         fsr_4k::prepare_fsr_4k(&mut prepared, preset)?;
         // SAFETY: Windows supports setting the environment across threads.
