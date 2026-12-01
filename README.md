@@ -42,7 +42,6 @@ the mean of matched A/B phases inside one run (same scene, settings and draw cou
 | Shadow-mask pass also left out (same run) | 197.1 ms | 5.07 | -13.9 % with the row above | **not shipped**: the GPU reset once |
 | DLSS Performance instead of Balanced | -9 % | n/a | -9 % | opt-in, costs sharpness |
 | Title buffers from 4 MB in card memory, 768 MB pool (same-day control with the 16 MB / 256 MB policy: 229.4 ms, 4.36 FPS) | 157.7 ms | 6.34 | **-31 %** | default on the 4060 profile; one run per side, GPU time 158 to 91 ms |
-| Small upload fills skip the flights wait where no shader write ever landed (`VICTORY_FILL_TITLE_FILLS`; buffer copies still wait, no blinking) | about 110 ms (A/B) | about 9.1 | **about -7 %** (A/B, one run) | default on the 4060 profile |
 | Translator: the console's legacy multiply in about half the operations (`VICTORY_LEGACY_SHORT`, same results; same-session control 123.6 ms) | 117.1 ms | 8.54 | **-5 %** | default on the 4060 profile |
 | In-place argument clamps in batches instead of one pass per draw, `VICTORY_FILL_TITLE` off (matched phases: a clamp per draw 152-156 ms) | about 124 ms | 8.1 | **-21 %** | default on the 4060 profile; `-Fast` adds `FILL_TITLE` back: about 107 ms, 9.3 FPS, but papers on the walls blink |
 
