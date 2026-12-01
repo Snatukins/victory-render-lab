@@ -239,7 +239,17 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
             #[cfg(feature = "diagnostics")]
             if hit {
                 let (kind, at, len, span) = match step {
-                    Step::Refresh(shadow, at, len) => ("a refresh of another host copy", *at, *len, shadow.span()),
+                    // (With the range of the copy in the way, start and length.)
+                    Step::Refresh(_, at, len) => {
+                        let w = copies.iter().find(|w| w.from < *at + *len && *at < w.to);
+                        let (a, b) = w.map_or((0, 0), |w| (w.from, w.to));
+                        let kind = match w.and_then(|w| w.shadow.as_ref()) {
+                            Some(s) if s.in_place() => "a refresh of another host copy (the copy wrote an import)",
+                            Some(_) => "a refresh of another host copy (the copy wrote a host copy)",
+                            None => "a refresh of another host copy (the copy wrote no host copy)",
+                        };
+                        (kind, *at, *len, (a as u64, (b - a) as u64))
+                    }
                     Step::Host(_, (from, to)) => ("a step of ours on the CPU", *from, to - from, (0, 0)),
                     Step::Plane((at, len), _) => ("a movie plane", *at, *len, (0, 0)),
                     _ => ("", 0, 0, (0, 0)),
@@ -1499,7 +1509,7 @@ pub(super) fn log(frames: f64) {
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
-         copies (of them {:.2} into other host copies of a destination, VICTORY_CARD_COPY_MIRRORS), {:.1} KB; {:.2} submissions          refused and waited",
+         copies (of them {:.2} into other host copies of a destination, VICTORY_CARD_COPY_MIRRORS), {:.1} KB; {:.2} submissions refused and waited",
         stage(),
         d[0],
         d[1],

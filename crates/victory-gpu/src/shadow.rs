@@ -6059,7 +6059,8 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 }
 
 /// The host copies other than `not`, and not in place, that hold some of `[from, to)`: of title
-/// buffers and loose ones (the nearest 64 and 256 starting before `to`).
+/// buffers and loose ones starting at most 256 MiB before `from` (a heap holds thousands of
+/// buffers in front of the one asked for).
 pub(crate) fn mirrors(from: u64, to: u64, not: &Arc<Shadow>) -> Vec<Arc<Shadow>> {
     let mut out: Vec<Arc<Shadow>> = Vec::new();
     let mut add = |s: &Arc<Shadow>| {
@@ -6068,12 +6069,13 @@ pub(crate) fn mirrors(from: u64, to: u64, not: &Arc<Shadow>) -> Vec<Arc<Shadow>>
             out.push(s.clone());
         }
     };
-    for (_, e) in buffers_read().range(..(to, 0)).rev().take(64) {
+    let low = from.saturating_sub(256 << 20);
+    for (_, e) in buffers_read().range((low, 0)..(to, 0)) {
         if let Some(s) = &e.shadow {
             add(s);
         }
     }
-    for (_, s) in LOOSE.read().unwrap_or_else(|e| e.into_inner()).range(..(to, 0)).rev().take(256) {
+    for (_, s) in LOOSE.read().unwrap_or_else(|e| e.into_inner()).range((low, 0)..(to, 0)) {
         add(s);
     }
     out
