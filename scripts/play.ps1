@@ -301,6 +301,14 @@ if ($Machine -eq '4060') {
         # operations, same results: 123.6 -> 117.1 ms standing in the cell at 4,300-4,500 draws (RTX 4060, one run
         # each, same session). The first launch after it translates the shaders again (several minutes).
         $settings.VICTORY_LEGACY_SHORT = '1'
+        # The frame's long wait for flights (a 20 KB copy in the title's heap, then a refresh of the bytes it
+        # wrote): the copy goes on the card, in order, writing title memory itself, and an import refreshed over
+        # those bytes no longer waits. Standing in the cell 121 -> 104.9 ms, blinking 1.3 -> 0.2 px/frame.
+        $settings.VICTORY_FILL_TITLE_FILLS = '1'
+        $settings.VICTORY_INPLACE_GPU_READS = '1'
+        $settings.VICTORY_INPLACE_GPU_READS_ALIASED = '1'
+        $settings.VICTORY_INPLACE_GPU_COPY_DESTS = '1'
+        $settings.VICTORY_CARD_COPY_MIRRORS = '1'
     }
     if (-not $PSBoundParameters.ContainsKey('Console')) { $Console = 'series-s' }
     if (-not $PSBoundParameters.ContainsKey('WarmPipelines')) { $WarmPipelines = $true }

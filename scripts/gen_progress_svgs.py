@@ -55,6 +55,7 @@ def frame_time():
         ("+ title buffers from 4 MB in card memory (default, -31%)", 157.7, "#2ea043"),
         ("+ batched argument clamps, FILL_TITLE off (default, -21%)", 124.0, "#2ea043"),
         ("+ shorter legacy multiply in the translator (default, -5%)", 117.1, "#2ea043"),
+        ("+ the frame's blocking copy done on the card (default, -13%)", 104.9, "#2ea043"),
     ]
     scale = 402.4 / 239.5
     body = ('<text class="t" x="20" y="28" font-size="14" font-weight="700">'
@@ -68,11 +69,11 @@ def frame_time():
                  f'{ms} ms · {1000/ms:.2f} FPS</text>')
         y += 46
     t = 1000 / TARGET_FPS
-    body += ('<text class="m" x="20" y="426" font-size="12">Development target</text>'
-             f'<rect class="grow" style="--d:.6s" x="20" y="434" width="{t*scale:.1f}" height="14" rx="4" fill="#58a6ff"/>'
-             f'<text class="fade" style="--d:1.5s" x="{t*scale+28:.1f}" y="446" fill="#58a6ff" font-size="12" font-weight="700">'
+    body += ('<text class="m" x="20" y="472" font-size="12">Development target</text>'
+             f'<rect class="grow" style="--d:.6s" x="20" y="480" width="{t*scale:.1f}" height="14" rx="4" fill="#58a6ff"/>'
+             f'<text class="fade" style="--d:1.5s" x="{t*scale+28:.1f}" y="492" fill="#58a6ff" font-size="12" font-weight="700">'
              f'{t:.1f} ms · {TARGET_FPS} FPS target</text>')
-    (OUT / "frame-time.svg").write_text(svg(640, 470, body, "Standing frame time by change, lower is better"))
+    (OUT / "frame-time.svg").write_text(svg(640, 516, body, "Standing frame time by change, lower is better"))
 
 
 def banner():
@@ -90,10 +91,10 @@ def banner():
 
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
-    fps = 1000 / 117.1
+    fps = 1000 / 104.9
     meter("opening", "Opening milestones", 80, "#2ea043", "#56d364",
           "Boot, title cards, character and lit scene seen. Repeatable at target speed: open.")
     meter("world-speed", "World speed", round(fps / TARGET_FPS * 100, 1), "#d29922", "#f0b429",
-          f"{fps:.1f} FPS standing (117 ms) of a {TARGET_FPS} FPS target = {fps:.2f} / {TARGET_FPS}. Build before this work: 1.1 FPS.")
+          f"{fps:.1f} FPS standing (105 ms) of a {TARGET_FPS} FPS target = {fps:.2f} / {TARGET_FPS}. Build before this work: 1.1 FPS.")
     frame_time()
     banner()

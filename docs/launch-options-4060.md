@@ -98,8 +98,14 @@ settles about twice for every flight: a later submission refreshes another host 
 has run (`card_steps::copied_read`). Blinking unchanged in every step. Next: patch that host copy on the card from
 the import, behind the copy, instead of waiting. All four switches stay off.
 
-## `VICTORY_CARD_COPY_MIRRORS=1` (experimental, off)
+## `VICTORY_CARD_COPY_MIRRORS=1` (on in the 4060 profile, with the four above)
 
 With `VICTORY_INPLACE_GPU_COPY_DESTS`: a card copy that writes an import also writes every other host copy of
 those bytes in the same list, and declares them. What the card writes to an import never lands, so nothing told
 those host copies; a later refresh of one waited for the copy's flight (70-80 ms a frame in the cell).
+
+Result: the card copy wrote an import at `0x1caadd310` (20 KB) and the refreshed host copy was the 1.25 MB import at
+`0x1caac0000`: both title memory itself, so that refresh no longer waits. Plain run, standing in the cell, all five
+switches on: **104.9 ms** (121 the same day without), blinking 0.23 px/frame (about 1.3 without); walking A/B on this
+switch: 0.4 against 0.5. Frames checked: same picture. The settles left are for "lists in the air" (33.6 ms a frame in
+1.8 waits). All five are on in the 4060 profile.
