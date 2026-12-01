@@ -51,3 +51,14 @@ numbers: [card-buffers-2026-11-30.md](card-buffers-2026-11-30.md) and
 | `VICTORY_PANEL=0`, `VICTORY_D3D12_DRED=0` | performance panel and device-removed data off | 231.1 against 229.4 ms: no gain | n/a |
 
 Run-to-run noise between launches is about 5 %, so a gain under that needs matched A/B phases (`VICTORY_AB`).
+
+## `VICTORY_FILL_TITLE_FILLS=1` (on in the 4060 profile)
+
+The `VICTORY_FILL_TITLE=2` rule (a small read of a page no shader's write ever landed in goes on without
+waiting for flights) for fills of upload memory only, not for buffer copies. Its target is the frame's longest
+wait: one 480-byte fill of the title's ring of constants a frame, 56.5 ms of a 122 ms frame in the cell.
+
+Measured (`VICTORY_AB=20,VICTORY_FILL_TITLE_FILLS`, one run, standing then walking, DLSS Balanced): each on
+phase against its two off neighbours, median -7 % over 10 pairs (standing: 123.7 -> 116.9 ms at the same draws);
+blinking per frame 0.3 on against 0.4 off. A diagnostics counter showed that no landing wrote into a page a
+skipped read had taken (0 pages): the blinking of `FILL_TITLE=2` does not come from stale shader writes in fills.
