@@ -2725,6 +2725,8 @@ impl std::hash::Hasher for PageHash {
 
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::host::stale_fills::landing(at, len);
     {
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
@@ -2761,6 +2763,8 @@ pub(crate) fn landing(at: usize, len: usize) {
 pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<(usize, u64)>) {
     let mut before = Vec::with_capacity(spans.len());
     let noted;
+    #[cfg(feature = "diagnostics")]
+    spans.iter().for_each(|&(at, len)| crate::host::stale_fills::landing(at, len));
     // The same pages at other addresses: copies of the memory there have not
     // what was put in either.
     let elsewhere: Vec<(usize, Vec<usize>)> = spans.iter().flat_map(|&(at, len)| elsewhere(at, len)).collect();

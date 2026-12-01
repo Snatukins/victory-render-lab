@@ -4477,7 +4477,90 @@ fn log_blame(frames: f64) {
 
 /// Whether flights that write `written` stop a read of `len` bytes at `src`.
 fn read_blocked(written: &[(usize, usize)], src: usize, len: usize) -> bool {
-    touches(written, src, src + len) && !fill_is_titles(src, len)
+    if !touches(written, src, src + len) {
+        return false;
+    }
+    let titles = fill_is_titles(src, len);
+    #[cfg(feature = "diagnostics")]
+    if titles {
+        stale_fills::skipped(src, len);
+    }
+    !titles
+}
+
+/// Diagnostics for [`fill_is_titles`]: the reads that went on without waiting for flights, and
+/// those a landing then wrote into within two frames (what the read took was older than what the
+/// flights in the air were putting there: the race that lets papers blink with `=2`).
+#[cfg(feature = "diagnostics")]
+pub(crate) mod stale_fills {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+    static STALE: AtomicU64 = AtomicU64::new(0);
+    /// 4 KiB page -> frame of the last read that went on there.
+    static PAGES: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
+    /// 4 KiB page -> reads there that a landing then wrote into.
+    static HIT: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
+
+    pub(crate) fn skipped(src: usize, len: usize) {
+        SKIPPED.fetch_add(1, Ordering::Relaxed);
+        let now = crate::frame::current();
+        let mut g = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let pages = g.get_or_insert_with(HashMap::new);
+        if pages.len() > 1 << 16 {
+            pages.retain(|_, f| *f + 2 >= now);
+        }
+        for page in src / 4096..=(src + len.max(1) - 1) / 4096 {
+            pages.insert(page, now);
+        }
+    }
+
+    /// What shaders wrote goes into `[at, at + len)`.
+    pub(crate) fn landing(at: usize, len: usize) {
+        if SKIPPED.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let now = crate::frame::current();
+        let mut hits = Vec::new();
+        {
+            let mut g = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pages) = g.as_mut() else { return };
+            for page in at / 4096..=(at + len.max(1) - 1) / 4096 {
+                if pages.get(&page).is_some_and(|f| *f + 2 >= now) {
+                    pages.remove(&page);
+                    hits.push(page);
+                }
+            }
+        }
+        if !hits.is_empty() {
+            STALE.fetch_add(hits.len() as u64, Ordering::Relaxed);
+            let mut g = HIT.lock().unwrap_or_else(|e| e.into_inner());
+            let hit = g.get_or_insert_with(HashMap::new);
+            hits.into_iter().for_each(|p| *hit.entry(p).or_default() += 1);
+        }
+    }
+
+    /// For the frame-rate line.
+    pub(crate) fn line(frames: f64) -> Option<String> {
+        let skipped = SKIPPED.swap(0, Ordering::Relaxed);
+        let stale = STALE.swap(0, Ordering::Relaxed);
+        if skipped == 0 {
+            return None;
+        }
+        let hit = HIT.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        let mut hit: Vec<(usize, u64)> = hit.into_iter().collect();
+        hit.sort_unstable_by_key(|h| std::cmp::Reverse(h.1));
+        let top: Vec<String> = hit.iter().take(8).map(|(p, n)| format!("{:#x} {n}", p * 4096)).collect();
+        Some(format!(
+            "fills without waiting for flights, per frame: {:.1}; pages a landing then wrote into: {:.2} (pages {}, top: {})",
+            skipped as f64 / frames,
+            stale as f64 / frames,
+            hit.len(),
+            top.join(", ")
+        ))
+    }
 }
 
 /// Whether they stop a title buffer copy, and if so whether by its source.
@@ -5407,6 +5490,10 @@ fn late_line(frames: f64) {
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
+    #[cfg(feature = "diagnostics")]
+    if let Some(line) = stale_fills::line(frames) {
+        tracing::info!("{line}");
+    }
     if late_exact() {
         let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
         tracing::info!(
