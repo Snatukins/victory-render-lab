@@ -6215,9 +6215,15 @@ impl Host {
         let code = code.ok_or_else(windows::core::Error::empty)?;
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
-        // in one submission.
-        const RESULTS: u64 = 1 << 20;
-        let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
+        // in one submission. `VICTORY_CARD_RESULTS_MB`: more. The area starts from
+        // the beginning only when no plan is out, and half full the flights are
+        // settled ([`Host::card_results_low`]): in the cell, with the frame's
+        // blocking copy on the card, 1.8 settles a frame, 33.6 ms.
+        let results: u64 = std::env::var("VICTORY_CARD_RESULTS_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(1 << 20, |mb| mb.clamp(1, 256) << 20);
+        let (differs, data) = self.shared_buffer(results).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
         // SAFETY: the blob's own bytes; the root signature is inside the
         // shader.
@@ -6240,7 +6246,7 @@ impl Host {
                 fetch: list()?,
                 root,
                 pso,
-                differs: (differs, data as usize, RESULTS),
+                differs: (differs, data as usize, results),
                 fetched: None,
                 taken: 0,
                 out: 0,

@@ -109,3 +109,9 @@ Result: the card copy wrote an import at `0x1caadd310` (20 KB) and the refreshed
 switches on: **104.9 ms** (121 the same day without), blinking 0.23 px/frame (about 1.3 without); walking A/B on this
 switch: 0.4 against 0.5. Frames checked: same picture. The settles left are for "lists in the air" (33.6 ms a frame in
 1.8 waits). All five are on in the 4060 profile.
+
+## `VICTORY_CARD_RESULTS_MB=<n>` (default 1)
+
+The card compare's result area. It starts from the beginning only when no plan is out, and half full the flights
+are settled: with the blocking copy on the card, 1.8 full settles a frame in the cell (33.6 ms of waits for "lists in
+the air").
