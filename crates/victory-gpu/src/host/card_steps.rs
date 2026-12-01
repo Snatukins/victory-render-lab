@@ -733,6 +733,8 @@ fn aliased_reads() -> bool {
 /// title memory before the copy has run, and later finds no change there to bring in. Without it a
 /// later submission refreshing one waited for the copy's flight ([`copied_read`]): 70-80 ms a frame in
 /// the cell (a 1.25 MB buffer holding bytes of the title's 20 KB copy).
+static MIRRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn copy_mirrors() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_CARD_COPY_MIRRORS") {
@@ -1314,7 +1316,7 @@ impl Host {
                         to: dst + len,
                         copy: true,
                     });
-                    if to.in_place() && copy_mirrors() {
+                    if copy_mirrors() {
                         for mirror in crate::shadow::mirrors(dst as u64, (dst + len) as u64, &to) {
                             let (start, size) = mirror.span();
                             let (a, b) = (dst.max(start as usize), (dst + len).min((start + size) as usize));
@@ -1367,6 +1369,7 @@ impl Host {
                 _ => continue,
             };
             ops.push(Op { from: (from.0, from.1 + (a - dst)), len: b - a, at: at + (a - dst) as u64, level, to: To::Copy(mirror, a) });
+            MIRRORS.fetch_add(1, Ordering::Relaxed);
         }
         // First every refresh, then the writes: the bytes compared with are
         // the title's. (One step for each host copy, over all that is read of
@@ -1496,10 +1499,11 @@ pub(super) fn log(frames: f64) {
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
-         copies, {:.1} KB; {:.2} submissions refused and waited",
+         copies (of them {:.2} into other host copies of a destination, VICTORY_CARD_COPY_MIRRORS), {:.1} KB; {:.2} submissions          refused and waited",
         stage(),
         d[0],
         d[1],
+        MIRRORS.swap(0, Ordering::Relaxed) as f64 / frames,
         d[2] / 1024.0,
         d[3],
     );
