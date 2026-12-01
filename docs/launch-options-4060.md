@@ -67,3 +67,33 @@ Plain run with it on (no A/B): 121.7 ms at 4,300-4,500 draws against 121.0 for t
 The fill no longer waits, but the frame still settles twice for every flight: the wait moves to the next read in
 the heap, a 20 KB buffer copy (56.3 ms a frame "for a buffer copy's source +0x5000"). The A/B phases' -7 % was
 an artifact of switching. A gain needs the copies too (which `FILL_TITLE=2` let go, with blinking); off.
+
+## `VICTORY_INPLACE_GPU_READS_ALIASED=1` (experimental, off)
+
+With `VICTORY_INPLACE_GPU_READS=1`: a buffer copy whose source lies in an import that the title's mapped views
+also hold is done on the card, in order behind the flights, instead of waiting for them. With
+`VICTORY_FILL_TITLE_FILLS=1` this is the next refusal: "imported source aliases mapped title memory", 64 ms a frame
+for a 20 KB copy from the title's 174 MB heap.
+
+## `VICTORY_INPLACE_GPU_COPY_DESTS=1` (experimental, off)
+
+A buffer copy done on the card may write an import (title memory itself); with the switch above also one that
+mapped views hold. With the three switches above the 20 KB copy was refused next for its destination ("imported
+destination is kept on the old path"): it copies within the 174 MB heap. Overlapping mirrors and textures of the
+written bytes are not told, as for the draws' own writes to the import.
+
+### Results of the card-copy chain (Dec 1, plain runs, standing in the cell)
+
+| Switches on (with `VICTORY_LEGACY_SHORT=1`) | ms at 4,300-4,500 draws | Longest wait left |
+|---|---|---|
+| none (control) | 121.0 | a 480-byte fill, 56.5 ms |
+| `FILL_TITLE_FILLS` | 121.7 | a 20 KB buffer copy's source, 56.3 ms |
+| + `INPLACE_GPU_READS` | 117.4 | same copy: "imported source aliases mapped title memory" |
+| + `INPLACE_GPU_READS_ALIASED` | 121.1 | same copy: "imported destination is kept on the old path" |
+| + `INPLACE_GPU_COPY_DESTS` | 118.6 | 70-80 ms: "a refresh of another host copy" of what the copy wrote |
+
+With all four, 8 buffer copies a frame run on the card and preparing fell from 42 to 34 ms, but the frame still
+settles about twice for every flight: a later submission refreshes another host copy (a 1.25 MB buffer at
+`0x1caac0000`) over bytes the card copy wrote, and reads them from title memory, where they are not until the copy
+has run (`card_steps::copied_read`). Blinking unchanged in every step. Next: patch that host copy on the card from
+the import, behind the copy, instead of waiting. All four switches stay off.

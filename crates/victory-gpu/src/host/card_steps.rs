@@ -223,13 +223,26 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
         return false;
     }
     runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| match step {
-            Step::Refresh(shadow, at, len) => copies
-                .iter()
-                .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
-            Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < *to && *from < w.to),
-            Step::Plane((at, len), _) => copies.iter().any(|w| w.from < at.saturating_add(*len) && *at < w.to),
-            _ => false,
+        list.deferred().copies.iter().any(|step| {
+            let hit = match step {
+                Step::Refresh(shadow, at, len) => copies
+                    .iter()
+                    .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
+                Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < *to && *from < w.to),
+                Step::Plane((at, len), _) => copies.iter().any(|w| w.from < at.saturating_add(*len) && *at < w.to),
+                _ => false,
+            };
+            #[cfg(feature = "diagnostics")]
+            if hit {
+                let (kind, at, len, span) = match step {
+                    Step::Refresh(shadow, at, len) => ("a refresh of another host copy", *at, *len, shadow.span()),
+                    Step::Host(_, (from, to)) => ("a step of ours on the CPU", *from, to - from, (0, 0)),
+                    Step::Plane((at, len), _) => ("a movie plane", *at, *len, (0, 0)),
+                    _ => ("", 0, 0, (0, 0)),
+                };
+                super::blame_copied(kind, at, len, span);
+            }
+            hit
         })
     })
 }
@@ -670,7 +683,20 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
 /// write is there: the one they all write it through, or without any the
 /// one shaders would be given.
 fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
-    holder_with_imports(writers, from, to, false, "imported destination is kept on the old path")
+    holder_with_imports(writers, from, to, copy_dests(), "imported destination is kept on the old path")
+}
+
+/// `VICTORY_INPLACE_GPU_COPY_DESTS=1`: a buffer copy done on the card may write an import (title memory
+/// itself, [`Shadow::gpu_writes`] declares the range as shader writes there do). With
+/// `VICTORY_INPLACE_GPU_READS_ALIASED` also one that mapped views hold. Not done: overlapping mirrors and
+/// textures of those bytes are not told, as for the draws' own writes to the import.
+fn copy_dests() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_INPLACE_GPU_COPY_DESTS") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_GPU_COPY_DESTS").is_some_and(|v| v == "1"))
 }
 
 fn source_holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
@@ -680,6 +706,20 @@ fn source_holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shado
     #[cfg(all(windows, feature = "diagnostics"))]
     let allow = crate::ab::pick("VICTORY_INPLACE_GPU_READS").unwrap_or(allow);
     holder_with_imports(writers, from, to, allow, "imported source is disabled")
+}
+
+/// `VICTORY_INPLACE_GPU_READS_ALIASED=1` (with `VICTORY_INPLACE_GPU_READS`): a buffer copy's source in
+/// an import that the title's mapped views also hold is read on the card too, in order behind the
+/// flights, instead of waiting for them and reading it on the CPU. The title's draws read and write
+/// the same import on the card every frame. In the cell the frame's longest wait (56-64 ms of a
+/// 120 ms frame) was for such a copy of 20 KB from the title's 174 MB heap.
+fn aliased_reads() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_INPLACE_GPU_READS_ALIASED") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_GPU_READS_ALIASED").is_some_and(|v| v == "1"))
 }
 
 fn holder_with_imports(
@@ -712,7 +752,7 @@ fn holder_with_imports(
         if !allow {
             return Err(disabled);
         }
-        if crate::inplace::cover(from, to - from) != crate::inplace::Cover::None {
+        if !aliased_reads() && crate::inplace::cover(from, to - from) != crate::inplace::Cover::None {
             return Err("imported source aliases mapped title memory");
         }
     }
