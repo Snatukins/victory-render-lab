@@ -301,6 +301,10 @@ if ($Machine -eq '4060') {
         # operations, same results: 123.6 -> 117.1 ms standing in the cell at 4,300-4,500 draws (RTX 4060, one run
         # each, same session). The first launch after it translates the shaders again (several minutes).
         $settings.VICTORY_LEGACY_SHORT = '1'
+        # Small upload fills (the title's ring of constants: the frame's longest wait for flights) go on without
+        # waiting where no shader's write ever landed; buffer copies still wait (FILL_TITLE=2 let those go too and
+        # papers blinked). A/B in one walking run: median -7 % over 10 on/off pairs, blinking unchanged.
+        $settings.VICTORY_FILL_TITLE_FILLS = '1'
     }
     if (-not $PSBoundParameters.ContainsKey('Console')) { $Console = 'series-s' }
     if (-not $PSBoundParameters.ContainsKey('WarmPipelines')) { $WarmPipelines = $true }
