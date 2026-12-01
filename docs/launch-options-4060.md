@@ -52,7 +52,7 @@ numbers: [card-buffers-2026-11-30.md](card-buffers-2026-11-30.md) and
 
 Run-to-run noise between launches is about 5 %, so a gain under that needs matched A/B phases (`VICTORY_AB`).
 
-## `VICTORY_FILL_TITLE_FILLS=1` (on in the 4060 profile)
+## `VICTORY_FILL_TITLE_FILLS=1` (off: no gain on its own)
 
 The `VICTORY_FILL_TITLE=2` rule (a small read of a page no shader's write ever landed in goes on without
 waiting for flights) for fills of upload memory only, not for buffer copies. Its target is the frame's longest
@@ -62,3 +62,8 @@ Measured (`VICTORY_AB=20,VICTORY_FILL_TITLE_FILLS`, one run, standing then walki
 phase against its two off neighbours, median -7 % over 10 pairs (standing: 123.7 -> 116.9 ms at the same draws);
 blinking per frame 0.3 on against 0.4 off. A diagnostics counter showed that no landing wrote into a page a
 skipped read had taken (0 pages): the blinking of `FILL_TITLE=2` does not come from stale shader writes in fills.
+
+Plain run with it on (no A/B): 121.7 ms at 4,300-4,500 draws against 121.0 for the morning's control: no gain.
+The fill no longer waits, but the frame still settles twice for every flight: the wait moves to the next read in
+the heap, a 20 KB buffer copy (56.3 ms a frame "for a buffer copy's source +0x5000"). The A/B phases' -7 % was
+an artifact of switching. A gain needs the copies too (which `FILL_TITLE=2` let go, with blinking); off.
