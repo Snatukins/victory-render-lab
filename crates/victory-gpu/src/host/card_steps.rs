@@ -229,6 +229,9 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
                     let (a, b) = (w.from.max(*at), w.to.min(*at + *len));
                     a < b
                         && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))
+                        // (Nor an import refreshed where the copy wrote an import: both are title memory
+                        // itself, written by the card in order.)
+                        && !(copy_mirrors() && shadow.in_place() && w.shadow.as_ref().is_some_and(|s| s.in_place()))
                         // (Unless the card copy wrote this host copy there too.)
                         && !copies.iter().any(|v| v.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, shadow)) && v.from <= a && b <= v.to)
                 }),
