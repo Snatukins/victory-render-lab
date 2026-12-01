@@ -4429,6 +4429,14 @@ fn blame_stale(stale: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) 
     }
 }
 
+/// The wait that comes next is for a step reading what a copy done on the card wrote
+/// ([`card_steps::copied_read`]): the step's kind, range and host copy (start, length).
+#[cfg(feature = "diagnostics")]
+fn blame_copied(kind: &'static str, at: usize, len: usize, span: (u64, u64)) {
+    let key = ("a host copy of what a copy done on the card wrote", kind, len, span.0 as usize, span.1 as usize);
+    BLAMED.lock().unwrap_or_else(|e| e.into_inner()).0 = Some((key, at));
+}
+
 /// The wait for what [`blame`] last named, or a wait of another reason than
 /// title memory read, took `us`.
 #[cfg(feature = "diagnostics")]

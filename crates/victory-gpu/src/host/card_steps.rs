@@ -223,13 +223,26 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
         return false;
     }
     runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| match step {
-            Step::Refresh(shadow, at, len) => copies
-                .iter()
-                .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
-            Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < *to && *from < w.to),
-            Step::Plane((at, len), _) => copies.iter().any(|w| w.from < at.saturating_add(*len) && *at < w.to),
-            _ => false,
+        list.deferred().copies.iter().any(|step| {
+            let hit = match step {
+                Step::Refresh(shadow, at, len) => copies
+                    .iter()
+                    .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
+                Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < *to && *from < w.to),
+                Step::Plane((at, len), _) => copies.iter().any(|w| w.from < at.saturating_add(*len) && *at < w.to),
+                _ => false,
+            };
+            #[cfg(feature = "diagnostics")]
+            if hit {
+                let (kind, at, len, span) = match step {
+                    Step::Refresh(shadow, at, len) => ("a refresh of another host copy", *at, *len, shadow.span()),
+                    Step::Host(_, (from, to)) => ("a step of ours on the CPU", *from, to - from, (0, 0)),
+                    Step::Plane((at, len), _) => ("a movie plane", *at, *len, (0, 0)),
+                    _ => ("", 0, 0, (0, 0)),
+                };
+                super::blame_copied(kind, at, len, span);
+            }
+            hit
         })
     })
 }
