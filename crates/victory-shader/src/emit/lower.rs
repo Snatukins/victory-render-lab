@@ -4569,8 +4569,24 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        if host_rdna() & super::rdna::MAX_MIN != 0 {
+        if host_rdna() & super::rdna::MAX_MIN != 0 || a == b {
             return r;
+        }
+        // A constant operand (most of them: clamps to a bound) settles it in fewer operations.
+        // Not zero: the two are never both zeros. A zero: the other one picks the zero if zero.
+        let k = (self.s.m.float_k(a), self.s.m.float_k(b));
+        if matches!(k, (Some(x), _) | (_, Some(x)) if x != 0.0) {
+            return r;
+        }
+        if let ((Some(z), _), x) | ((_, Some(z)), x) = (k, if k.0.is_some() { b } else { a }) {
+            let bits = self.as_int(x);
+            let magnitude = self.s.m.i32(0x7FFF_FFFF);
+            let m = self.s.m.bin(c, Bin::And, bits, magnitude);
+            let zero = self.s.m.i32(0);
+            let zeros = self.s.m.cmp(c, pred::EQ, m, zero);
+            // max: +0 over anything zero, else the other zero; min: -0 likewise.
+            let pick = if max != z.is_sign_negative() { self.s.m.f32(z.to_bits()) } else { x };
+            return self.s.m.select(c, zeros, pick, r);
         }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);

@@ -703,6 +703,31 @@ fn max_and_min_order_negative_zero_below_positive_zero() {
     }
 }
 
+/// With a constant operand (`max_min`'s shorter forms) or one register twice the zeros order
+/// as without: inline 0 is +0, `neg` on it -0, inline 242 is 1.0.
+#[test]
+fn max_and_min_with_a_constant_or_repeated_operand_order_zeros() {
+    let (pz, nz, one, m1) = (0_u32, 0x8000_0000_u32, 0x3F80_0000_u32, 0xBF80_0000_u32);
+    let xs = [nz, pz, m1, one];
+    // (name, op, src0, neg, results for x = -0, +0, -1, 1)
+    let ops: [(&str, u16, u16, u8, [u32; 4]); 7] = [
+        ("v_max_f32 0, x", 0x110, 128, 0, [pz, pz, pz, one]),
+        ("v_min_f32 0, x", 0x10F, 128, 0, [nz, pz, m1, pz]),
+        ("v_max_f32 -0, x", 0x110, 128, 1, [nz, pz, nz, one]),
+        ("v_min_f32 -0, x", 0x10F, 128, 1, [nz, nz, m1, nz]),
+        ("v_max_f32 1.0, x", 0x110, 242, 0, [one, one, one, one]),
+        ("v_min_f32 1.0, x", 0x10F, 242, 0, [nz, pz, m1, one]),
+        ("v_max_f32 x, x", 0x110, vgpr(1), 0, [nz, pz, m1, one]),
+    ];
+    let cases: Vec<[u32; 4]> = xs.iter().map(|&x| [x, 0, 0, 0]).collect();
+    for (name, op, src0, neg, want) in ops {
+        let shader = build_valu_cs(&vop3_mod(op, 0, src0, vgpr(1), 0, 0, neg, 0, false));
+        run_cases(&shader, &cases, |backend, i, inp, got| {
+            assert_eq!(got, want[i], "{backend}: {name} {inp:x?}");
+        });
+    }
+}
+
 /// The f16 forms go through the same `max_min` helper, after widening to f32.
 #[test]
 fn f16_max_and_min_order_negative_zero_below_positive_zero() {
