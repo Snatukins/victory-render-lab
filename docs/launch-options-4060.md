@@ -51,3 +51,9 @@ numbers: [card-buffers-2026-11-30.md](card-buffers-2026-11-30.md) and
 | `VICTORY_PANEL=0`, `VICTORY_D3D12_DRED=0` | performance panel and device-removed data off | 231.1 against 229.4 ms: no gain | n/a |
 
 Run-to-run noise between launches is about 5 %, so a gain under that needs matched A/B phases (`VICTORY_AB`).
+
+## `VICTORY_FILL_TITLE_FILLS=1` (experimental, off)
+
+The `VICTORY_FILL_TITLE=2` rule (a small read of a page no shader's write ever landed in goes on without
+waiting for flights) for fills of upload memory only, not for buffer copies. Its target is the frame's longest
+wait: one 480-byte fill of the title's ring of constants a frame, 56.5 ms of a 122 ms frame in the cell.

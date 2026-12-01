@@ -4338,6 +4338,20 @@ fn fill_title_ever() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_TITLE_EVER").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_FILL_TITLE_FILLS=1`: [`fill_is_titles`]' rule for fills of upload memory alone, not
+/// for buffer copies: a page no shader's write ever landed in is read without waiting for flights.
+/// The wait it takes away is the frame's longest (56.5 ms of a 122 ms frame in the cell, one fill
+/// of 480 bytes of the title's ring of constants a frame); `VICTORY_FILL_TITLE=2` also let buffer
+/// copies go on and papers on the cell walls blinked while walking.
+fn fill_only_titles(src: usize, len: usize) -> bool {
+    const SMALL: usize = 64 << 10;
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_TITLE_FILLS").is_some_and(|v| v == "1"));
+    #[cfg(feature = "diagnostics")]
+    let on = crate::ab::pick("VICTORY_FILL_TITLE_FILLS").unwrap_or(on);
+    on && len <= SMALL && !crate::watch::landed_lately(src, len, u64::MAX)
+}
+
 fn fill_title_mode() -> u32 {
     static MODE: OnceLock<u32> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_FILL_TITLE").ok().as_deref() {
@@ -4476,11 +4490,11 @@ fn log_blame(frames: f64) {
 }
 
 /// Whether flights that write `written` stop a read of `len` bytes at `src`.
-fn read_blocked(written: &[(usize, usize)], src: usize, len: usize) -> bool {
+fn read_blocked(written: &[(usize, usize)], src: usize, len: usize, fill: bool) -> bool {
     if !touches(written, src, src + len) {
         return false;
     }
-    let titles = fill_is_titles(src, len);
+    let titles = fill_is_titles(src, len) || fill && fill_only_titles(src, len);
     #[cfg(feature = "diagnostics")]
     if titles {
         stale_fills::skipped(src, len);
@@ -4565,7 +4579,7 @@ pub(crate) mod stale_fills {
 
 /// Whether they stop a title buffer copy, and if so whether by its source.
 fn copy_blocked(written: &[(usize, usize)], dst: usize, src: usize, len: usize) -> Option<bool> {
-    let read = read_blocked(written, src, len);
+    let read = read_blocked(written, src, len, false);
     (read || touches(written, dst, dst + len)).then_some(read)
 }
 
@@ -4596,7 +4610,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     }
                 }
                 &Step::Fill(_, src, len, _) => {
-                    if read_blocked(written, src, len) {
+                    if read_blocked(written, src, len, true) {
                         if count {
                             LATE_STATS[16].fetch_add(1, Ordering::Relaxed);
                             #[cfg(feature = "diagnostics")]

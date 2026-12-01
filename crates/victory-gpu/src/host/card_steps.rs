@@ -738,7 +738,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                 Step::Fill(_, src, len, to) => Does::Fill {
                     src: *src,
                     len: *len,
-                    asked: read_blocked(written, *src, *len),
+                    asked: read_blocked(written, *src, *len, true),
                     to: to.is_some(),
                 },
                 Step::Texture(staging) => {
